@@ -1,0 +1,371 @@
+{% load static %}
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>我的任务 - ab-pilot AI 自主编程流水线</title>
+  <link rel="icon" type="image/svg+xml" href="{% static 'web/favicon.svg' %}">
+  <link rel="stylesheet" href="{% static 'web/css/stratisvibe.css' %}?v=20261214b">
+  <script src="{% static 'web/js/marked.min.js' %}"></script>
+</head>
+<body>
+
+  <!-- Header & Navigation -->
+  <header class="header">
+    <div class="header-container">
+      <a href="{% url 'index' %}" class="nav-logo">
+        <span>Pilot</span>
+      </a>
+
+      <nav>
+        <ul class="nav-links">
+          <li><a href="{% url 'index' %}">发起任务</a></li>
+          <li><a href="{% url 'tasks' %}" class="active">我的任务</a></li>
+        </ul>
+      </nav>
+
+      <div class="nav-right-actions">
+        <span style="font-size: 13px; font-weight: 700; color: var(--primary-color);">
+          {{ user.username }}
+        </span>
+        <a href="{% url 'logout' %}" class="outline-btn btn-sm">
+          退出
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main class="app-container">
+    <!-- Title Section -->
+    <div class="pilot-title-section">
+      <div class="pilot-bg-title">TASKS</div>
+      <h1 class="pilot-title">我的任务记录</h1>
+      <p class="pilot-subtitle">
+        查看已提交的研发需求、GitLab Issue 跟踪状态以及自主流水线流转进度。
+      </p>
+    </div>
+
+    <!-- 任务流水表格卡片 -->
+    <div class="stratis-card" style="padding: 0; overflow: visible;">
+      <div style="padding: 20px 28px; border-bottom: 1px solid var(--border-color); display: flex; justify-content: space-between; align-items: center; background: #ffffff; border-radius: 16px 16px 0 0;">
+        <div style="font-family: var(--font-display); font-weight: 800; color: var(--primary-color); font-size: 17px; display: flex; align-items: center; gap: 10px;">
+          <span style="color: var(--accent-color);">●</span>
+          <span>任务队列流水表</span>
+        </div>
+        <form method="get" action="{% url 'tasks' %}" id="taskFilterForm" class="task-filter-form">
+          <input type="hidden" name="project_id" value="{{ selected_project_id }}">
+          <input type="hidden" name="status" value="{{ selected_status }}">
+
+          <div class="task-dropdown" data-filter-name="project_id">
+            <button type="button" class="task-dropdown-trigger{% if selected_project_id %} is-active{% endif %}">
+              <span>{{ selected_project_label }}</span>
+              <svg class="task-dropdown-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
+            </button>
+            <div class="task-dropdown-menu">
+              <button type="button" class="task-dropdown-item{% if not selected_project_id %} is-selected{% endif %}" data-value="">全部仓库</button>
+              {% for opt in project_options %}
+              <button type="button" class="task-dropdown-item{% if selected_project_id == opt.id|stringformat:'s' %} is-selected{% endif %}" data-value="{{ opt.id }}">{{ opt.name }}</button>
+              {% endfor %}
+            </div>
+          </div>
+
+          <div class="task-dropdown" data-filter-name="status">
+            <button type="button" class="task-dropdown-trigger{% if selected_status %} is-active{% endif %}">
+              <span>{{ selected_status_label }}</span>
+              <svg class="task-dropdown-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
+            </button>
+            <div class="task-dropdown-menu">
+              <button type="button" class="task-dropdown-item{% if not selected_status %} is-selected{% endif %}" data-value="">全部状态</button>
+              {% for value, label in filter_status_choices %}
+              <button type="button" class="task-dropdown-item{% if selected_status == value %} is-selected{% endif %}" data-value="{{ value }}">{{ label }}</button>
+              {% endfor %}
+            </div>
+          </div>
+
+          {% if selected_project_id or selected_status %}
+          <a href="{% url 'tasks' %}" class="btn-action-subtle">重置</a>
+          {% endif %}
+        </form>
+      </div>
+
+      <div style="overflow-x: auto; border-radius: 0 0 16px 16px;">
+        <table class="stratis-table stratis-table-compact">
+          <thead>
+            <tr>
+              <th style="min-width: 240px;">需求标题 / 任务</th>
+              <th>目标仓库 &amp; 基准分支</th>
+              <th>标签</th>
+              <th>GitLab Issue</th>
+              <th>流转状态</th>
+              <th style="text-align: right; white-space: nowrap;">操作</th>
+            </tr>
+          </thead>
+          <tbody id="tasksTableBody">
+            {% for task in tasks %}
+            <tr id="task-row-{{ task.id }}">
+              <td style="min-width: 240px; max-width: 340px;">
+                <div style="font-weight: 700; color: var(--text-dark); margin-bottom: 4px; font-size: 13.5px; line-height: 1.45; display: flex; align-items: flex-start; gap: 6px;">
+                  <span>{{ task.title }}</span>
+                  {% if task.revision_round > 1 %}
+                  <span style="font-size: 10px; font-weight: 700; color: var(--indigo); background: var(--indigo-light); padding: 1px 6px; border-radius: 4px; flex-shrink: 0; margin-top: 2px;">v{{ task.revision_round }}</span>
+                  {% endif %}
+                </div>
+                <div style="font-family: var(--font-mono); font-size: 11px; color: var(--text-light); white-space: nowrap;">
+                  ID: {{ task.id|stringformat:".8s" }}...
+                  <span style="margin-left: 4px; font-family: var(--font-sans); color: var(--text-light);">· {{ task.created_at|date:"m-d H:i" }}</span>
+                </div>
+              </td>
+              <td style="white-space: nowrap;">
+                <div style="font-family: var(--font-sans); font-weight: 700; color: var(--primary-color); font-size: 13px;">
+                  {{ task.project_name }}
+                </div>
+                <div style="font-family: var(--font-sans); font-size: 12px; color: var(--text-muted);">
+                  base: <span style="color: var(--accent-color); font-weight: 700;">{{ task.base_branch }}</span>
+                </div>
+              </td>
+              <td style="white-space: nowrap;">
+                <div style="display: flex; flex-wrap: wrap; gap: 6px;">
+                  {% for badge in task.label_badges %}
+                  <span class="task-label-badge" data-project-id="{{ task.project_id }}" data-label-name="{{ badge.name }}" style="background-color: {{ badge.color }}; color: {{ badge.text_color }}; border-color: {{ badge.color }};">
+                    {{ badge.name }}
+                  </span>
+                  {% empty %}
+                  <span style="color: var(--text-light); font-size: 12px;">-</span>
+                  {% endfor %}
+                </div>
+              </td>
+              <td style="white-space: nowrap;">
+                {% if task.gitlab_issue_url %}
+                <a href="{{ task.gitlab_issue_url }}" target="_blank" rel="noopener noreferrer" style="color: var(--primary-color); font-family: var(--font-sans); font-size: 13px; font-weight: 700; text-decoration: underline; display: inline-flex; align-items: center; gap: 4px; white-space: nowrap;">
+                  <span>Issue #{{ task.gitlab_issue_iid }}</span>
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path>
+                    <polyline points="15 3 21 3 21 9"></polyline>
+                    <line x1="10" y1="14" x2="21" y2="3"></line>
+                  </svg>
+                </a>
+                {% if task.gitlab_mr_url %}
+                <div style="margin-top: 4px;">
+                  <a href="{{ task.gitlab_mr_url }}" target="_blank" rel="noopener noreferrer" style="color: var(--indigo); font-family: var(--font-sans); font-size: 12px; font-weight: 700; text-decoration: underline;">MR !{{ task.gitlab_mr_iid }} ↗</a>
+                </div>
+                {% endif %}
+                {% elif task.status == "CONFIRMING" %}
+                <button type="button" class="btn-preview-issue issue-confirm-tag" data-task-id="{{ task.id }}" title="预览拟建 Issue 内容并确认立项">
+                  <span>● 待确认立项</span>
+                </button>
+                {% else %}
+                <span style="color: var(--text-light); font-family: var(--font-sans); font-size: 12px;">未关联</span>
+                {% endif %}
+              </td>
+              <td>
+                <div style="display: flex; align-items: center; gap: 10px; flex-wrap: nowrap;" id="task-flow-{{ task.id }}">
+                  <!-- CI/CD 5 阶段流动节点条 -->
+                  <div class="pipeline-track" title="CI/CD 流转进度">
+                    {% for stg in task.get_pipeline_stages %}
+                    <div class="pipeline-step {{ stg.state }}" title="{{ stg.name }}: {{ stg.desc }}">
+                      <span class="pipeline-step-dot"></span>
+                      <span>{{ stg.name }}</span>
+                    </div>
+                    {% if not forloop.last %}
+                    <span class="pipeline-divider">➔</span>
+                    {% endif %}
+                    {% endfor %}
+                  </div>
+                  {% if task.status == "REJECTED" or task.status == "FAILED" %}
+                  {% if task.error_message %}
+                  <button type="button" class="btn-toggle-diag" data-task-id="{{ task.id }}" style="font-size: 11px; color: var(--rose); font-family: var(--font-sans); font-weight: 700; text-decoration: underline; background: none; border: none; cursor: pointer; white-space: nowrap;">
+                    原因 ▼
+                  </button>
+                  {% endif %}
+                  {% endif %}
+                </div>
+
+                <!-- 拦截诊断详情面板 (初始隐藏，支持点击即刻滑出) -->
+                <div id="diag-drawer-{{ task.id }}" class="rejection-drawer">
+                  <div class="rejection-title">
+                    <span>准入拦截诊断报告</span>
+                  </div>
+                  <div class="rejection-body">{{ task.error_message|default:"未通过前置检查或存在方案冲突" }}</div>
+                </div>
+              </td>
+              <td style="text-align: right; white-space: nowrap;">
+                <div style="display: inline-flex; align-items: center; gap: 6px; justify-content: flex-end;">
+                  <button type="button" class="btn-debug-log btn-action-debug" data-task-id="{{ task.id }}" title="查看 AI 工具调用轨迹与结构化裁决日志">
+                    调试日志
+                  </button>
+                  {% if task.status == "QUEUED" %}
+                  <button type="button" class="btn-start-task btn-main btn-sm" data-task-id="{{ task.id }}" title="创建隔离分支并启动 AI 编码" style="padding: 5px 12px; font-size: 12px;">
+                    开始编码
+                  </button>
+                  {% elif task.status == "RUNNING" or task.status == "TESTING" %}
+                  <button type="button" class="btn-cancel-task btn-action-danger" data-task-id="{{ task.id }}" {% if task.cancel_requested %}disabled{% endif %}>
+                    {% if task.cancel_requested %}中止中...{% else %}中止{% endif %}
+                  </button>
+                  {% elif task.status == "NEEDS_HUMAN" or task.status == "FAILED" or task.status == "SUCCESS" %}
+                  <button type="button" class="btn-retry-task btn-action-subtle" data-task-id="{{ task.id }}" title="保留原 Issue 并重新启动 Stage 2 编码">
+                    {% if task.status == "SUCCESS" %}重新编码{% else %}重试编码{% endif %}
+                  </button>
+                  {% endif %}
+                  <button type="button" class="btn-delete-task btn-action-danger" data-task-id="{{ task.id }}" data-task-title="{{ task.title }}" data-task-status="{{ task.status }}" title="删除该任务记录">
+                    删除
+                  </button>
+                </div>
+              </td>
+            </tr>
+            {% empty %}
+            <tr>
+              <td colspan="6" style="text-align: center; padding: 50px 20px; color: var(--text-light);">
+                <div style="font-size: 15px; font-weight: 700; color: var(--text-dark); margin-bottom: 6px;">暂无提交的任务记录</div>
+                <div style="font-size: 13px; margin-bottom: 18px; color: var(--text-muted);">点击上方按钮发起你的第一个自主编程任务</div>
+                <a href="{% url 'index' %}" class="btn-main btn-sm">+ 立即发起任务</a>
+              </td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </main>
+
+  <!-- 极简单行页脚 -->
+  <footer style="text-align: center; padding: 24px 16px; font-size: 12px; color: var(--text-light); border-top: 1px solid var(--border-color); margin-top: auto; font-family: var(--font-sans);">
+    <span>&copy; 2026 ab-pilot (AutoBot Pilot)</span>
+  </footer>
+
+  <!-- 交互与 CI/CD 实时轮询脚本 -->
+  <script src="{% static 'web/js/common.js' %}?v=20261209a"></script>
+  <script src="{% static 'web/js/tasks-page.js' %}?v=20261214b"></script>
+  <script src="{% static 'web/js/debug-log-viewer.js' %}?v=20261211c"></script>
+  <script src="{% static 'web/js/tasks-board.js' %}?v=20261210e"></script>
+
+  <!-- Issue 预览与确认立项模态框 -->
+  <div id="issuePreviewModal" class="stratis-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="previewIssueTitle">
+    <div class="stratis-modal-box stratis-modal-preview">
+      <div class="issue-preview-head">
+        <div>
+          <div style="font-size: 11px; font-weight: 700; font-family: var(--font-sans); color: #0e7490; margin-bottom: 4px;">
+            拟建 GitLab Issue 预览
+          </div>
+          <h3 id="previewIssueTitle" style="font-size: 16px; font-weight: 800; color: var(--primary-color); margin: 0;"></h3>
+          <div id="previewIssueMeta" class="issue-preview-meta"></div>
+        </div>
+        <button type="button" id="btnCloseIssuePreview" style="font-size: 20px; color: var(--text-light); background: none; border: none; cursor: pointer; padding: 4px 8px;">✕</button>
+      </div>
+      <div style="padding: 20px 24px; overflow-y: auto; background: #ffffff; flex: 1;">
+        <div id="previewIssueArchitect" class="issue-preview-architect" style="display: none;"></div>
+        <div id="previewIssueMarkdown" class="markdown-preview"></div>
+      </div>
+      <div style="padding: 14px 24px; border-top: 1px solid var(--border-color); background: var(--bg-light); display: flex; flex-direction: column; gap: 10px;">
+        <div id="previewIssueError" class="stratis-modal-error" style="margin-bottom: 0;"></div>
+        <div class="stratis-modal-actions-end" style="align-items: center;">
+          <span id="previewIssueHint" style="font-size: 12px; color: var(--text-muted); margin-right: auto; display: none;">仅建单排队，不自动编码</span>
+          <button type="button" id="btnCancelIssuePreview" class="outline-btn btn-sm">关闭</button>
+          <button type="button" id="btnConfirmIssueCreate" class="btn-main btn-sm" style="display: none;">确认立项</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 删除任务确认模态框 (紧凑版) -->
+  <div id="deleteConfirmModal" class="stratis-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="deleteModalHeading">
+    <div class="stratis-modal-box stratis-modal-compact">
+      <div class="stratis-modal-compact-head">
+        <span class="stratis-modal-icon-danger">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="3 6 5 6 21 6"></polyline>
+            <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path>
+            <path d="M10 11v6"></path>
+            <path d="M14 11v6"></path>
+            <path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"></path>
+          </svg>
+        </span>
+        <h3 id="deleteModalHeading" style="font-family: var(--font-display); font-size: 16px; font-weight: 800; color: var(--primary-color); margin: 0;">
+          确认删除任务
+        </h3>
+      </div>
+      <p style="font-size: 12px; color: var(--text-muted); margin-bottom: 12px; line-height: 1.5;">
+        删除后任务记录与追踪状态将无法恢复。
+      </p>
+      <div class="stratis-modal-target-card">
+        <span id="deleteModalTaskTitle"></span>
+      </div>
+      <label id="deleteCleanupOption" style="display: none; align-items: center; gap: 8px; font-size: 12px; color: var(--text-dark); margin: 10px 0 4px; cursor: pointer;">
+        <input type="checkbox" id="deleteCleanupCheckbox" checked>
+        <span>同步关闭未合入的 GitLab Issue 并清理未合并的远端分支</span>
+      </label>
+      <div id="deleteModalError" class="stratis-modal-error"></div>
+      <div class="stratis-modal-actions-end">
+        <button type="button" id="btnCancelDeleteTask" class="outline-btn btn-sm">取消</button>
+        <button type="button" id="btnConfirmDeleteTask" class="btn-danger-main btn-sm">确认删除</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- AI 全链路调试日志模态框 -->
+  <div id="debugLogModal" class="stratis-modal-backdrop">
+    <div class="stratis-modal-box" style="max-width: 920px; max-height: 88vh; display: flex; flex-direction: column; overflow: hidden; padding: 0;">
+      <div style="padding: 18px 24px; border-bottom: 1px solid var(--border-color); display: flex; justify-content: space-between; align-items: center; background: #f8fafc;">
+        <div>
+          <div style="font-size: 11px; font-weight: 700; font-family: var(--font-sans); color: var(--accent-color); display: flex; align-items: center; gap: 6px; margin-bottom: 4px;">
+            <span>执行详情</span>
+          </div>
+          <h3 id="debugLogTitle" style="font-size: 16px; font-weight: 800; color: var(--primary-color);"></h3>
+          <div id="debugLogMeta" style="font-size: 12px; color: var(--text-muted); display: flex; flex-wrap: wrap; gap: 14px; margin-top: 6px; font-family: var(--font-sans);"></div>
+        </div>
+        <button type="button" id="btnCloseDebugLog" style="font-size: 20px; color: var(--text-light); background: none; border: none; cursor: pointer; padding: 4px 8px;">✕</button>
+      </div>
+      <div style="padding: 20px 24px; overflow-y: auto; background: #ffffff; display: flex; flex-direction: column; gap: 18px;">
+        <div>
+          <div style="font-size: 12px; font-weight: 700; color: var(--primary-color); margin-bottom: 8px;">
+            执行流程
+          </div>
+          <div id="debugFlowGraph" class="flow-graph-wrap"></div>
+          <div id="debugFlowDetail" class="flow-node-detail" style="display: none;"></div>
+        </div>
+        <div>
+          <div style="font-size: 12px; font-weight: 700; color: var(--primary-color); margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center; gap: 12px;">
+            <span>执行日志</span>
+            <div class="debug-filter-bar">
+              <button type="button" class="debug-filter-btn active" data-filter="all">全部</button>
+              <button type="button" class="debug-filter-btn" data-filter="stage">仅阶段结论</button>
+              <button type="button" class="debug-filter-btn" data-filter="error">仅报错与拦截</button>
+            </div>
+          </div>
+          <div id="debugTraceStructured" class="debug-structured-wrap"></div>
+          <pre id="debugTraceContent" class="debug-console-pre" style="display: none;"></pre>
+        </div>
+        <div>
+          <details class="debug-round-card">
+            <summary class="debug-round-summary">
+              <span>审查结果</span>
+              <span class="debug-round-meta">JSON</span>
+            </summary>
+            <pre id="debugEvalJson" class="debug-round-body" style="max-height: 280px; margin: 0;"></pre>
+          </details>
+        </div>
+        <div id="debugEngineDiagSection" style="display: none;">
+          <div style="font-size: 12px; font-weight: 700; color: var(--primary-color); margin-bottom: 8px;">
+            运行与 Token 统计
+          </div>
+          <div id="debugEvalMetricsGrid" class="eval-metrics-grid" style="display: none;"></div>
+          <details class="debug-round-card">
+            <summary class="debug-round-summary">
+              <span>诊断详情</span>
+              <span class="debug-round-meta">JSON</span>
+            </summary>
+            <pre id="debugEngineDiag" class="debug-round-body" style="max-height: 220px; margin: 0;"></pre>
+          </details>
+        </div>
+      </div>
+      <div style="padding: 14px 24px; border-top: 1px solid var(--border-color); background: #f8fafc; display: flex; justify-content: flex-end; gap: 10px;">
+        <button type="button" id="btnCopyDebugLog" class="outline-btn btn-sm">复制完整日志</button>
+        <button type="button" onclick="document.getElementById('debugLogModal').classList.remove('active')" class="btn-main btn-sm">
+          关闭窗口
+        </button>
+      </div>
+    </div>
+  </div>
+
+</body>
+</html>

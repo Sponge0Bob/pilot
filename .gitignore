@@ -1,0 +1,25 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+.pytest_cache/
+
+# Virtual environments
+.venv/
+
+# Environment variables & secrets
+.env
+.env.local
+
+# SQLite Database
+*.sqlite3
+db.sqlite3
+
+# Temporary worktree directory
+.worktrees/
+tmp/
+downloads/
+raw_template/

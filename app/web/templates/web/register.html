@@ -1,0 +1,80 @@
+{% load static %}
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>注册账号 - ab-pilot AI 自主编程流水线</title>
+  <link rel="icon" type="image/svg+xml" href="{% static 'web/favicon.svg' %}">
+  <link rel="stylesheet" href="{% static 'web/css/stratisvibe.css' %}?v=20261126font">
+</head>
+<body style="min-height: 100vh; display: flex; align-items: center; justify-content: center; background-color: var(--bg-white); padding: 24px;">
+
+  <div style="max-width: 440px; width: 100%;">
+    <div class="stratis-card" style="padding: 40px 36px; box-shadow: 0 20px 45px rgba(15, 23, 42, 0.08);">
+      <!-- Brand Logo Header -->
+      <div style="text-align: center; margin-bottom: 30px;">
+        <div class="nav-logo" style="justify-content: center; font-size: 28px; margin-bottom: 8px;">
+          Stratis<span>Pilot</span>
+        </div>
+        <p style="color: var(--text-muted); font-size: 13px;">
+          创建账号以使用自主流水线
+        </p>
+      </div>
+
+      {% if messages %}
+      <div style="margin-bottom: 20px;">
+        {% for message in messages %}
+        <div style="padding: 10px 14px; border-radius: 8px; font-size: 13px; background: var(--rose-light); border: 1px solid var(--rose); color: #991b1b; text-align: center;">
+          {{ message }}
+        </div>
+        {% endfor %}
+      </div>
+      {% endif %}
+
+      {% if not registration_disabled %}
+      <form method="POST" action="{% url 'register' %}">
+        {% csrf_token %}
+        <div class="form-group">
+          <label class="form-label">用户名</label>
+          <input type="text" name="username" class="form-input" placeholder="输入 3-20 位英文字符/数字" required autofocus>
+        </div>
+
+        <div class="form-group">
+          <label class="form-label">工作邮箱</label>
+          <input type="email" name="email" class="form-input" placeholder="you@example.com">
+        </div>
+
+        <div class="form-group">
+          <label class="form-label">设置密码</label>
+          <input type="password" name="password" class="form-input" placeholder="至少 6 位密码" required>
+        </div>
+
+        <div class="form-group" style="margin-bottom: 26px;">
+          <label class="form-label">确认密码</label>
+          <input type="password" name="confirm_password" class="form-input" placeholder="再次输入密码" required>
+        </div>
+
+        <button type="submit" class="btn-main" style="width: 100%; justify-content: center; font-weight: 800; padding: 13px;">
+          创建研发账号 ➔
+        </button>
+      </form>
+      {% endif %}
+
+      <div style="margin-top: 24px; text-align: center; font-size: 13px; color: var(--text-muted);">
+        {% if registration_disabled %}
+        <a href="{% url 'login' %}" style="color: var(--primary-color); font-weight: 700;">返回登录</a>
+        {% else %}
+        已有研发账号？ <a href="{% url 'login' %}" style="color: var(--primary-color); font-weight: 700;">返回登录</a>
+        {% endif %}
+      </div>
+    </div>
+
+    <!-- 底部版权声明 -->
+    <div style="text-align: center; font-size: 12px; color: var(--text-light); margin-top: 16px;">
+      <span>&copy; 2026 ab-pilot (AutoBot Pilot)</span>
+    </div>
+  </div>
+
+</body>
+</html>

@@ -1,0 +1,624 @@
+/**
+ * tasks-page.js - 任务看板页面轮询、预览、驳回诊断与删除交互
+ */
+  document.addEventListener('DOMContentLoaded', function() {
+    const getCsrfToken = () => (window.AbPilotCommon ? window.AbPilotCommon.getCsrfToken() : "");
+
+    function renderPipelineTrack(stages) {
+      let stagesHtml = '<div class="pipeline-track" title="CI/CD 流转进度">';
+      stages.forEach((stg, idx) => {
+        stagesHtml += `
+          <div class="pipeline-step ${stg.state}" title="${stg.name}: ${stg.desc}">
+            <span class="pipeline-step-dot"></span>
+            <span>${stg.name}</span>
+          </div>`;
+        if (idx < stages.length - 1) {
+          stagesHtml += '<span class="pipeline-divider">➔</span>';
+        }
+      });
+      stagesHtml += '</div>';
+      return stagesHtml;
+    }
+
+    function updateTaskIssueCell(tr, task) {
+      if (!tr) return;
+      const issueTd = tr.querySelector('td:nth-child(4)');
+      if (!issueTd) return;
+      if (task.gitlab_issue_url && task.gitlab_issue_iid) {
+        issueTd.innerHTML = `
+          <a href="${task.gitlab_issue_url}" target="_blank" rel="noopener noreferrer" style="color: var(--primary-color); font-family: var(--font-sans); font-size: 13px; font-weight: 700; text-decoration: underline; display: inline-flex; align-items: center; gap: 4px;">
+            <span>Issue #${task.gitlab_issue_iid}</span>
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path>
+              <polyline points="15 3 21 3 21 9"></polyline>
+              <line x1="10" y1="14" x2="21" y2="3"></line>
+            </svg>
+          </a>${task.gitlab_mr_url ? `<div style="margin-top:4px;"><a href="${task.gitlab_mr_url}" target="_blank" rel="noopener noreferrer" style="color: var(--indigo); font-family: var(--font-sans); font-size: 12px; font-weight: 700; text-decoration: underline;">MR !${task.gitlab_mr_iid || ''} ↗</a></div>` : ''}`;
+      } else if (task.status === 'CONFIRMING') {
+        issueTd.innerHTML = `
+          <button type="button" class="btn-preview-issue issue-confirm-tag" data-task-id="${task.id}" title="预览拟建 Issue 内容并确认立项">
+            <span>● 待确认立项</span>
+          </button>`;
+      } else {
+        issueTd.innerHTML = '<span style="color: var(--text-light); font-family: var(--font-sans); font-size: 12px;">未关联</span>';
+      }
+    }
+
+    function syncTaskActionButtons(tr, task) {
+      const actionWrap = tr ? tr.querySelector('td:last-child > div') : null;
+      if (!actionWrap) return;
+      const delBtn = actionWrap.querySelector('.btn-delete-task');
+
+      const existingStartBtn = actionWrap.querySelector('.btn-start-task');
+      if (task.status === 'QUEUED') {
+        if (!existingStartBtn) {
+          const startBtn = document.createElement('button');
+          startBtn.type = 'button';
+          startBtn.className = 'btn-start-task btn-main btn-sm';
+          startBtn.setAttribute('data-task-id', task.id);
+          startBtn.title = '创建隔离分支并启动 AI 编码';
+          startBtn.style.cssText = 'padding: 5px 12px; font-size: 12px;';
+          startBtn.textContent = '开始编码';
+          actionWrap.insertBefore(startBtn, delBtn);
+        }
+      } else if (existingStartBtn) {
+        existingStartBtn.remove();
+      }
+
+      const existingCancelBtn = actionWrap.querySelector('.btn-cancel-task');
+      if (task.status === 'RUNNING' || task.status === 'TESTING') {
+        if (!existingCancelBtn) {
+          const cancelBtn = document.createElement('button');
+          cancelBtn.type = 'button';
+          cancelBtn.className = 'btn-cancel-task btn-action-danger';
+          cancelBtn.setAttribute('data-task-id', task.id);
+          cancelBtn.textContent = task.cancel_requested ? '中止中...' : '中止';
+          cancelBtn.disabled = Boolean(task.cancel_requested);
+          actionWrap.insertBefore(cancelBtn, delBtn);
+        } else {
+          existingCancelBtn.textContent = task.cancel_requested ? '中止中...' : '中止';
+          existingCancelBtn.disabled = Boolean(task.cancel_requested);
+        }
+      } else if (existingCancelBtn) {
+        existingCancelBtn.remove();
+      }
+
+      if (delBtn) {
+        delBtn.setAttribute('data-task-status', task.status);
+      }
+
+      const existingRetryBtn = actionWrap.querySelector('.btn-retry-task');
+      if (task.status === 'FAILED' || task.status === 'NEEDS_HUMAN' || task.status === 'SUCCESS') {
+        const retryLabel = task.status === 'SUCCESS' ? '重新编码' : '重试编码';
+        if (!existingRetryBtn) {
+          const retryBtn = document.createElement('button');
+          retryBtn.type = 'button';
+          retryBtn.className = 'btn-retry-task btn-action-subtle';
+          retryBtn.setAttribute('data-task-id', task.id);
+          retryBtn.title = '保留原 Issue 并重新启动 Stage 2 编码';
+          retryBtn.textContent = retryLabel;
+          actionWrap.insertBefore(retryBtn, delBtn);
+        } else {
+          existingRetryBtn.textContent = retryLabel;
+        }
+      } else if (existingRetryBtn) {
+        existingRetryBtn.remove();
+      }
+    }
+
+    const filterForm = document.getElementById('taskFilterForm');
+    if (filterForm) {
+      const dropdowns = filterForm.querySelectorAll('.task-dropdown');
+      dropdowns.forEach(dd => {
+        const trigger = dd.querySelector('.task-dropdown-trigger');
+        const filterName = dd.getAttribute('data-filter-name');
+        const hiddenInput = filterForm.querySelector(`input[name="${filterName}"]`);
+        if (trigger) {
+          trigger.addEventListener('click', (e) => {
+            e.stopPropagation();
+            const isOpen = dd.classList.contains('open');
+            dropdowns.forEach(other => other.classList.remove('open'));
+            if (!isOpen) dd.classList.add('open');
+          });
+        }
+        dd.querySelectorAll('.task-dropdown-item').forEach(item => {
+          item.addEventListener('click', () => {
+            if (hiddenInput) {
+              hiddenInput.value = item.getAttribute('data-value') || '';
+            }
+            filterForm.submit();
+          });
+        });
+      });
+      document.addEventListener('click', () => {
+        dropdowns.forEach(dd => dd.classList.remove('open'));
+      });
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') {
+          dropdowns.forEach(dd => dd.classList.remove('open'));
+        }
+      });
+    }
+
+    // 1. 展开/收起拦截诊断 + 预览立项 + 删除任务
+    document.addEventListener('click', function(e) {
+      const toggleBtn = e.target.closest('.btn-toggle-diag');
+      if (toggleBtn) {
+        const taskId = toggleBtn.getAttribute('data-task-id');
+        const drawer = document.getElementById('diag-drawer-' + taskId);
+        if (drawer) {
+          const isAct = drawer.classList.contains('active');
+          drawer.classList.toggle('active');
+          toggleBtn.textContent = isAct ? '原因 ▼' : '收起 ▲';
+        }
+        return;
+      }
+
+      const previewBtn = e.target.closest('.btn-preview-issue');
+      if (previewBtn) {
+        const taskId = previewBtn.getAttribute('data-task-id');
+        openIssuePreviewModal(taskId);
+        return;
+      }
+
+      // 2. 删除单条任务记录（确认模态框）
+      const deleteBtn = e.target.closest('.btn-delete-task');
+      if (deleteBtn) {
+        const taskId = deleteBtn.getAttribute('data-task-id');
+        const taskTitle = deleteBtn.getAttribute('data-task-title') || '该任务';
+        openDeleteConfirmModal(taskId, taskTitle, deleteBtn);
+        return;
+      }
+
+      // 4. 查看 AI 全链路调试日志
+      const debugBtn = e.target.closest('.btn-debug-log');
+      if (debugBtn) {
+        const taskId = debugBtn.getAttribute('data-task-id');
+        fetch(`/api/tasks/${taskId}/detail/`)
+          .then(res => res.json())
+          .then(data => {
+            if (data.status === 'ok' && data.task) {
+              const t = data.task;
+              const modal = document.getElementById('debugLogModal');
+              document.getElementById('debugLogTitle').textContent = t.title;
+              document.getElementById('debugLogMeta').innerHTML = `
+                <span>任务ID: <b>${t.id}</b></span>
+                <span>状态: <b>${t.status_display}</b></span>`;
+              const rawLogs = (t.execution_logs && t.execution_logs.trim())
+                ? t.execution_logs
+                : '';
+              const tracePre = document.getElementById('debugTraceContent');
+              tracePre.textContent = rawLogs || '（该任务暂无记录到执行追踪日志，可能是旧版历史任务或测试入库数据）';
+              const structuredEl = document.getElementById('debugTraceStructured');
+              if (window.renderStructuredDebugLogs && structuredEl) {
+                const activeFilter = document.querySelector('.debug-filter-btn.active')?.getAttribute('data-filter') || 'all';
+                window.renderStructuredDebugLogs(rawLogs, structuredEl, activeFilter);
+              }
+              document.getElementById('debugEvalJson').textContent =
+                JSON.stringify(t.evaluation_result || {}, null, 2);
+              modal.classList.add('active');
+            } else {
+              console.error('获取调试日志失败:', data.message);
+            }
+          })
+          .catch(err => console.error('获取调试日志失败:', err));
+      }
+    });
+
+    // 删除任务确认模态框控制
+    const deleteModal = document.getElementById('deleteConfirmModal');
+    const deleteTitleEl = document.getElementById('deleteModalTaskTitle');
+    const deleteErrorEl = document.getElementById('deleteModalError');
+    const confirmDeleteBtn = document.getElementById('btnConfirmDeleteTask');
+    const cancelDeleteBtn = document.getElementById('btnCancelDeleteTask');
+    const deleteCleanupOption = document.getElementById('deleteCleanupOption');
+    const deleteCleanupCheckbox = document.getElementById('deleteCleanupCheckbox');
+    let pendingDeleteTask = null;
+    let isDeletingTask = false;
+
+    function openDeleteConfirmModal(taskId, taskTitle, triggerBtn) {
+      if (!deleteModal) return;
+      const taskStatus = triggerBtn ? (triggerBtn.getAttribute('data-task-status') || '') : '';
+      pendingDeleteTask = { taskId, triggerBtn, taskStatus };
+      isDeletingTask = false;
+      deleteTitleEl.textContent = taskTitle;
+      deleteErrorEl.textContent = '';
+      deleteErrorEl.classList.remove('active');
+      if (deleteCleanupOption && deleteCleanupCheckbox) {
+        if (taskStatus === 'SUCCESS') {
+          deleteCleanupOption.style.display = 'flex';
+          deleteCleanupCheckbox.checked = true;
+        } else {
+          deleteCleanupOption.style.display = 'none';
+        }
+      }
+      confirmDeleteBtn.disabled = false;
+      confirmDeleteBtn.textContent = '确认删除';
+      cancelDeleteBtn.disabled = false;
+      deleteModal.classList.add('active');
+    }
+
+    function closeDeleteConfirmModal() {
+      if (!deleteModal || isDeletingTask) return;
+      deleteModal.classList.remove('active');
+      pendingDeleteTask = null;
+    }
+
+    if (cancelDeleteBtn) {
+      cancelDeleteBtn.addEventListener('click', closeDeleteConfirmModal);
+    }
+    if (deleteModal) {
+      deleteModal.addEventListener('click', (e) => {
+        if (e.target === deleteModal) closeDeleteConfirmModal();
+      });
+    }
+    // Issue 预览与确认立项模态框控制
+    const previewModal = document.getElementById('issuePreviewModal');
+    const previewTitleEl = document.getElementById('previewIssueTitle');
+    const previewMetaEl = document.getElementById('previewIssueMeta');
+    const previewArchitectBox = document.getElementById('previewIssueArchitect');
+    const previewMarkdownEl = document.getElementById('previewIssueMarkdown');
+    const previewErrorEl = document.getElementById('previewIssueError');
+    const previewHintEl = document.getElementById('previewIssueHint');
+    const closePreviewBtn = document.getElementById('btnCloseIssuePreview');
+    const cancelPreviewBtn = document.getElementById('btnCancelIssuePreview');
+    const confirmPreviewBtn = document.getElementById('btnConfirmIssueCreate');
+    let pendingConfirmTaskId = null;
+    let isConfirmingIssue = false;
+
+    const escapeHtml = (text) => (window.AbPilotCommon ? window.AbPilotCommon.escapeHtml(text) : String(text || ""));
+
+    function closeIssuePreviewModal() {
+      if (!previewModal || isConfirmingIssue) return;
+      previewModal.classList.remove('active');
+      pendingConfirmTaskId = null;
+    }
+
+    function openIssuePreviewModal(taskId) {
+      if (!previewModal) return;
+      pendingConfirmTaskId = taskId;
+      isConfirmingIssue = false;
+      previewErrorEl.textContent = '';
+      previewErrorEl.classList.remove('active');
+      previewTitleEl.textContent = '正在加载拟建 Issue 预览...';
+      previewMetaEl.innerHTML = '';
+      previewArchitectBox.style.display = 'none';
+      previewArchitectBox.innerHTML = '';
+      previewMarkdownEl.innerHTML = '<div style="color: var(--text-muted); font-size: 13px;">加载中...</div>';
+      confirmPreviewBtn.style.display = 'none';
+      if (previewHintEl) previewHintEl.style.display = 'none';
+      confirmPreviewBtn.disabled = false;
+      confirmPreviewBtn.textContent = '确认立项';
+      previewModal.classList.add('active');
+
+      fetch(`/api/tasks/${taskId}/detail/`)
+        .then(res => res.json())
+        .then(data => {
+          if (data.status !== 'ok' || !data.task) {
+            previewErrorEl.textContent = data.message || '加载任务详情失败';
+            previewErrorEl.classList.add('active');
+            return;
+          }
+          const t = data.task;
+          const evalRes = t.evaluation_result || {};
+          const preview = evalRes.issue_preview || {};
+          const decision = evalRes.decision || {};
+
+          previewTitleEl.textContent = preview.title || t.title;
+          const labels = Array.isArray(preview.labels) && preview.labels.length > 0 ? preview.labels : (t.labels || []);
+          const labelsHtml = labels.map(l => `<span class="task-label-badge" style="background: var(--bg-white); color: var(--primary-color); border-color: var(--border-strong);">${escapeHtml(l)}</span>`).join('');
+          previewMetaEl.innerHTML = `
+            <span>仓库: <b>${escapeHtml(t.project_name)}</b></span>
+            <span>分支: <b>${escapeHtml(t.base_branch)}</b></span>
+            <span>状态: <b>${escapeHtml(t.status_display)}</b></span>
+            ${labelsHtml ? `<span style="display:inline-flex; gap:4px; flex-wrap:wrap;">${labelsHtml}</span>` : ''}`;
+
+          const files = Array.isArray(decision.impacted_files) ? decision.impacted_files : [];
+          const notes = (decision.architect_notes || '').trim();
+          if (files.length > 0 || notes) {
+            let archHtml = '<div style="font-size: 12px; font-weight: 700; color: var(--primary-color); margin-bottom: 6px;">架构师走查摘要</div>';
+            if (files.length > 0) {
+              archHtml += `<div style="display:flex; flex-wrap:wrap; gap:6px; margin-bottom:${notes ? '8px' : '0'};">` +
+                files.map(f => `<span class="issue-preview-file-chip">${escapeHtml(f)}</span>`).join('') +
+                '</div>';
+            }
+            if (notes) {
+              archHtml += `<div style="font-size: 12px; color: var(--text-muted); line-height: 1.55;">${escapeHtml(notes)}</div>`;
+            }
+            previewArchitectBox.innerHTML = archHtml;
+            previewArchitectBox.style.display = 'block';
+          }
+
+          const mdText = preview.description || t.task_markdown || '';
+          if (typeof marked !== 'undefined') {
+            previewMarkdownEl.innerHTML = marked.parse(mdText);
+          } else {
+            previewMarkdownEl.innerHTML = `<pre>${escapeHtml(mdText)}</pre>`;
+          }
+
+          if (t.status === 'CONFIRMING') {
+            confirmPreviewBtn.style.display = 'inline-flex';
+            if (previewHintEl) previewHintEl.style.display = 'inline';
+          }
+        })
+        .catch(err => {
+          console.error('加载 Issue 预览失败:', err);
+          previewErrorEl.textContent = '网络异常，无法加载 Issue 预览。';
+          previewErrorEl.classList.add('active');
+        });
+    }
+
+    if (closePreviewBtn) closePreviewBtn.addEventListener('click', closeIssuePreviewModal);
+    if (cancelPreviewBtn) cancelPreviewBtn.addEventListener('click', closeIssuePreviewModal);
+    if (previewModal) {
+      previewModal.addEventListener('click', (e) => {
+        if (e.target === previewModal) closeIssuePreviewModal();
+      });
+    }
+    if (confirmPreviewBtn) {
+      confirmPreviewBtn.addEventListener('click', () => {
+        if (!pendingConfirmTaskId || isConfirmingIssue) return;
+        const taskId = pendingConfirmTaskId;
+        isConfirmingIssue = true;
+        confirmPreviewBtn.disabled = true;
+        cancelPreviewBtn.disabled = true;
+        confirmPreviewBtn.textContent = '正在创建 Issue...';
+        previewErrorEl.classList.remove('active');
+
+        fetch(`/api/tasks/${taskId}/confirm/`, {
+          method: 'POST',
+          headers: {
+            'X-CSRFToken': getCsrfToken(),
+            'Content-Type': 'application/json'
+          }
+        })
+          .then(res => res.json().then(data => ({ ok: res.ok, data })))
+          .then(({ ok, data }) => {
+            if (ok && data.status === 'ok' && data.task) {
+              const updated = data.task;
+              const flowContainer = document.getElementById('task-flow-' + taskId);
+              if (flowContainer) {
+                flowContainer.innerHTML = renderPipelineTrack(updated.stages || []);
+                const tr = flowContainer.closest('tr');
+                updateTaskIssueCell(tr, updated);
+                syncTaskActionButtons(tr, updated);
+              }
+              isConfirmingIssue = false;
+              confirmPreviewBtn.disabled = false;
+              cancelPreviewBtn.disabled = false;
+              confirmPreviewBtn.textContent = '确认立项';
+              closeIssuePreviewModal();
+            } else {
+              previewErrorEl.textContent = data.message || '创建 GitLab Issue 失败，请稍后重试。';
+              previewErrorEl.classList.add('active');
+              isConfirmingIssue = false;
+              confirmPreviewBtn.disabled = false;
+              cancelPreviewBtn.disabled = false;
+              confirmPreviewBtn.textContent = '确认立项';
+            }
+          })
+          .catch(err => {
+            console.error('确认创建 Issue 失败:', err);
+            previewErrorEl.textContent = '网络异常，创建 GitLab Issue 失败。';
+            previewErrorEl.classList.add('active');
+            isConfirmingIssue = false;
+            confirmPreviewBtn.disabled = false;
+            cancelPreviewBtn.disabled = false;
+            confirmPreviewBtn.textContent = '确认立项';
+          });
+      });
+    }
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape') return;
+      if (deleteModal && deleteModal.classList.contains('active')) {
+        closeDeleteConfirmModal();
+      } else if (previewModal && previewModal.classList.contains('active')) {
+        closeIssuePreviewModal();
+      } else {
+        const debugModal = document.getElementById('debugLogModal');
+        if (debugModal && debugModal.classList.contains('active')) {
+          debugModal.classList.remove('active');
+        }
+      }
+    });
+
+    if (confirmDeleteBtn) {
+      confirmDeleteBtn.addEventListener('click', () => {
+        if (!pendingDeleteTask || isDeletingTask) return;
+        const { taskId, triggerBtn, taskStatus } = pendingDeleteTask;
+        const cleanupRemote = taskStatus === 'SUCCESS'
+          ? Boolean(deleteCleanupCheckbox && deleteCleanupCheckbox.checked)
+          : true;
+
+        isDeletingTask = true;
+        confirmDeleteBtn.disabled = true;
+        cancelDeleteBtn.disabled = true;
+        confirmDeleteBtn.textContent = '删除中...';
+        deleteErrorEl.classList.remove('active');
+
+        fetch(`/api/tasks/${taskId}/delete/`, {
+          method: 'POST',
+          headers: {
+            'X-CSRFToken': getCsrfToken(),
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({ cleanup_remote: cleanupRemote })
+        })
+          .then(res => res.json().then(data => ({ ok: res.ok, data })))
+          .then(({ ok, data }) => {
+            if (ok && (data.status === 'success' || data.status === 'ok')) {
+              const row = document.getElementById('task-row-' + taskId) || (triggerBtn ? triggerBtn.closest('tr') : null);
+              if (row) row.remove();
+              const tbody = document.getElementById('tasksTableBody');
+              const remaining = tbody ? tbody.querySelectorAll('tr[id^="task-row-"]').length : 0;
+              const countEl = document.getElementById('tasksTotalNumber');
+              if (countEl) countEl.textContent = remaining;
+              isDeletingTask = false;
+              closeDeleteConfirmModal();
+              if (remaining === 0) {
+                window.location.reload();
+              }
+            } else {
+              deleteErrorEl.textContent = data.message || '删除任务失败，请稍后重试。';
+              deleteErrorEl.classList.add('active');
+              isDeletingTask = false;
+              confirmDeleteBtn.disabled = false;
+              cancelDeleteBtn.disabled = false;
+              confirmDeleteBtn.textContent = '确认删除';
+            }
+          })
+          .catch(err => {
+            console.error('删除任务失败:', err);
+            deleteErrorEl.textContent = '网络异常，删除任务失败，请检查网络连接。';
+            deleteErrorEl.classList.add('active');
+            isDeletingTask = false;
+            confirmDeleteBtn.disabled = false;
+            cancelDeleteBtn.disabled = false;
+            confirmDeleteBtn.textContent = '确认删除';
+          });
+      });
+    }
+
+    // 3. 动态轮询处于运行中的流水线任务 (3 秒轮询)
+    function pollActiveTasks() {
+      const activeRows = document.querySelectorAll('.pipeline-step.running');
+      if (activeRows.length === 0) return; // 无活跃任务则不发起轮询
+
+      // 透传当前页面筛选参数（project_id / status），避免轮询覆盖用户筛选结果
+      fetch('/api/tasks/poll/' + window.location.search)
+        .then(res => res.json())
+        .then(data => {
+          if (data.status === 'ok' && data.tasks) {
+            let hasRunning = false;
+            data.tasks.forEach(task => {
+              const flowContainer = document.getElementById('task-flow-' + task.id);
+              if (!flowContainer) return;
+
+              // 检查该任务是否仍在流转
+              if (task.status === 'EVALUATING' || task.status === 'RUNNING' || task.status === 'TESTING' || task.status === 'PENDING') {
+                hasRunning = true;
+              }
+
+              // 更新节点条
+              const stagesHtml = renderPipelineTrack(task.stages);
+
+              let diagBtnHtml = '';
+              if ((task.status === 'REJECTED' || task.status === 'FAILED') && task.error_message) {
+                diagBtnHtml = `
+                  <button type="button" class="btn-toggle-diag" data-task-id="${task.id}" style="font-size: 11px; color: var(--rose); font-family: var(--font-sans); font-weight: 700; text-decoration: underline; background: none; border: none; cursor: pointer; white-space: nowrap;">
+                    原因 ▼
+                  </button>`;
+              }
+
+              flowContainer.innerHTML = stagesHtml + diagBtnHtml;
+
+              // 如果已驳回，动态就绪抽屉内容，确保点击「查看拦截原因」立即滑出
+              if ((task.status === 'REJECTED' || task.status === 'FAILED') && task.error_message) {
+                let drawer = document.getElementById('diag-drawer-' + task.id);
+                if (!drawer) {
+                  drawer = document.createElement('div');
+                  drawer.id = 'diag-drawer-' + task.id;
+                  drawer.className = 'rejection-drawer';
+                  flowContainer.parentElement.appendChild(drawer);
+                }
+                drawer.innerHTML = `
+                  <div class="rejection-title">
+                    <span>准入拦截诊断报告</span>
+                  </div>
+                  <div class="rejection-body">${task.error_message}</div>`;
+              }
+
+              // 动态同步 GitLab Issue 列与操作列按钮（支持 CONFIRMING 预览立项 / REJECTED 重提）
+              const tr = flowContainer.closest('tr');
+              updateTaskIssueCell(tr, task);
+              syncTaskActionButtons(tr, task);
+            });
+
+            if (hasRunning) {
+              setTimeout(pollActiveTasks, 3000);
+            }
+          }
+        })
+        .catch(err => console.error('轮询流转状态失败:', err));
+    }
+
+    // 模态框关闭
+    const debugCloseBtn = document.getElementById('btnCloseDebugLog');
+    if (debugCloseBtn) {
+      debugCloseBtn.addEventListener('click', () => {
+        document.getElementById('debugLogModal').classList.remove('active');
+      });
+    }
+    const copyDebugBtn = document.getElementById('btnCopyDebugLog');
+    if (copyDebugBtn) {
+      function markCopied() {
+        const orig = copyDebugBtn.textContent;
+        copyDebugBtn.textContent = '已复制';
+        setTimeout(() => { copyDebugBtn.textContent = orig; }, 1500);
+      }
+      function fallbackCopy(text) {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.cssText = 'position:fixed;top:-9999px;left:-9999px;opacity:0;';
+        document.body.appendChild(ta);
+        ta.select();
+        let ok = false;
+        try {
+          ok = document.execCommand('copy');
+        } catch (_e) {
+          ok = false;
+        }
+        document.body.removeChild(ta);
+        if (ok) markCopied();
+      }
+      copyDebugBtn.addEventListener('click', () => {
+        const traceText = document.getElementById('debugTraceContent').textContent || '';
+        const jsonText = document.getElementById('debugEvalJson').textContent || '';
+        const combined = `=== EXECUTION TRACE ===\n${traceText}\n\n=== EVALUATION RESULT JSON ===\n${jsonText}`;
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(combined).then(markCopied).catch(() => fallbackCopy(combined));
+        } else {
+          fallbackCopy(combined);
+        }
+      });
+    }
+
+    // 同步 GitLab 官方标签颜色
+    const getContrastText = (hexColor) => (window.AbPilotCommon ? window.AbPilotCommon.getContrastText(hexColor) : "#ffffff");
+
+    function hydrateTaskLabelColors() {
+      const badges = Array.from(document.querySelectorAll('.task-label-badge[data-project-id]'));
+      if (badges.length === 0) return;
+      const projectIds = [...new Set(badges.map(b => b.getAttribute('data-project-id')).filter(Boolean))];
+      projectIds.forEach(pid => {
+        fetch(`/api/projects/${pid}/labels/`)
+          .then(res => res.json())
+          .then(data => {
+            if (data.status !== 'ok' || !Array.isArray(data.labels)) return;
+            const colorMap = {};
+            data.labels.forEach(l => {
+              if (l.name && l.color) colorMap[l.name] = l.color;
+            });
+            badges
+              .filter(b => b.getAttribute('data-project-id') === pid)
+              .forEach(b => {
+                const name = b.getAttribute('data-label-name');
+                const hex = colorMap[name];
+                if (hex) {
+                  b.style.backgroundColor = hex;
+                  b.style.borderColor = hex;
+                  b.style.color = getContrastText(hex);
+                }
+              });
+          })
+          .catch(() => {});
+      });
+    }
+
+    hydrateTaskLabelColors();
+
+    // 启动初始轮询
+    setTimeout(pollActiveTasks, 2500);
+  });

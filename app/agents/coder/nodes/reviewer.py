@@ -1,0 +1,223 @@
+"""
+reviewer.py - 独立 Code Review 节点（支持只读查证工具，核对 Task.md 验收标准 + git diff + 测试结果）
+"""
+from __future__ import annotations
+
+import re
+from typing import Any, Callable
+
+from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
+from langchain_core.tools import tool
+
+from app.agents.coder.context.token_manager import TokenTracker
+from app.agents.coder.nodes.planner import parse_json_payload
+from app.agents.coder.prompts import build_reviewer_system_prompt
+from app.agents.coder.sandbox_backend import WorktreeSandboxBackend
+from app.agents.coder.state import CoderGraphState
+
+
+def _build_readonly_tools(backend: WorktreeSandboxBackend):
+    @tool
+    def read_code(
+        file_path: str | None = None,
+        path: str | None = None,
+        offset: int = 0,
+        limit: int = 200,
+    ) -> str:
+        """只读查看仓库中指定文件的指定行区间，核对调用链或接口定义（兼容 file_path / path 参数名）。"""
+        target = (file_path or path or "").strip()
+        if not target:
+            return "Error: 请提供 file_path 或 path 参数"
+        res = backend.read(target, offset=offset, limit=limit)
+        if res.error:
+            return f"Error: {res.error}"
+        return (res.file_data or {}).get("content", "")
+
+    @tool
+    def grep_code(pattern: str, path: str = ".") -> str:
+        """只读正则检索代码符号或调用点。"""
+        res = backend.grep(pattern, path=path, max_count=50)
+        if res.error:
+            return f"Error: {res.error}"
+        matches = res.matches or []
+        return "\n".join(f"{m['path']}:{m['line']}: {m['text']}" for m in matches) or "(无匹配)"
+
+    @tool
+    def glob_files(pattern: str, path: str = ".") -> str:
+        """按通配符查找仓库文件。"""
+        res = backend.glob(pattern, path=path)
+        if res.error:
+            return f"Error: {res.error}"
+        return "\n".join(m["path"] for m in (res.matches or [])) or "(无匹配)"
+
+    return [read_code, grep_code, glob_files]
+
+
+def find_hollow_tests_in_diff(diff_patch: str) -> list[str]:
+    """检测 diff 中新增的空壳测试函数（仅有 pass / ... / docstring，无实质逻辑或断言）"""
+    if not diff_patch:
+        return []
+    added_lines = [
+        line[1:]
+        for line in diff_patch.splitlines()
+        if line.startswith("+") and not line.startswith("+++")
+    ]
+    hollow: list[str] = []
+    i = 0
+    while i < len(added_lines):
+        m = re.match(r"^\s*(?:async\s+)?def\s+(test_[A-Za-z0-9_]+)\s*\(", added_lines[i])
+        if not m:
+            i += 1
+            continue
+        fn_name = m.group(1)
+        fn_indent = len(added_lines[i]) - len(added_lines[i].lstrip())
+        i += 1
+        body_lines: list[str] = []
+        while i < len(added_lines):
+            cur = added_lines[i]
+            if cur.strip() and (len(cur) - len(cur.lstrip())) <= fn_indent:
+                break
+            if cur.strip() and not cur.strip().startswith("#"):
+                body_lines.append(cur.strip())
+            i += 1
+        stripped_body = [
+            b for b in body_lines
+            if b not in ("pass", "...")
+            and not (b.startswith('"""') and b.endswith('"""'))
+            and not (b.startswith("'''") and b.endswith("'''"))
+        ]
+        if not stripped_body:
+            hollow.append(fn_name)
+    return hollow
+
+
+def reviewer_node(
+    state: CoderGraphState,
+    llm: Any,
+    token_tracker: TokenTracker,
+    backend: WorktreeSandboxBackend | None = None,
+    log_cb: Callable[[str], None] | None = None,
+) -> dict:
+    logs = list(state.get("logs") or [])
+    diff_patch = (state.get("diff_patch") or "").strip()
+    changed_files = state.get("changed_files") or []
+
+    if not diff_patch and not changed_files:
+        report = "REJECT: 工作区没有任何代码变更（空 diff），拒绝通过 Review。"
+        msg = f"[ReviewerAgent] 打回: {report}"
+        logs.append(msg)
+        if log_cb:
+            log_cb(msg)
+        return {
+            "review_passed": False,
+            "review_report": report,
+            "logs": logs,
+            "token_usage": token_tracker.to_dict(),
+        }
+
+    hollow_tests = find_hollow_tests_in_diff(diff_patch)
+    if hollow_tests:
+        report = f"REJECT: 检测到空壳测试函数（无实质断言或测试逻辑）: {', '.join(hollow_tests)}，请补全真实有效测试后再提交审批。"
+        msg = f"[ReviewerAgent] 打回: {report}"
+        logs.append(msg)
+        if log_cb:
+            log_cb(msg)
+        return {
+            "review_passed": False,
+            "review_report": report,
+            "logs": logs,
+            "token_usage": token_tracker.to_dict(),
+        }
+
+    diff_limit = 16000
+    trunc_note = (
+        f"\n... [diff 已截断，原文共 {len(diff_patch)} 字符；请用 read_code 只读工具核查完整改动] ..."
+        if len(diff_patch) > diff_limit
+        else ""
+    )
+
+    prompt = (
+        f"### 需求任务书 (Task.md)\n{state['task_markdown']}\n\n"
+        f"### 改动文件列表\n{', '.join(changed_files)}\n\n"
+        f"### git diff 补丁\n```diff\n{diff_patch[:diff_limit]}{trunc_note}\n```\n\n"
+        f"### 沙箱测试输出\n{(state.get('test_output') or '')[:3000]}"
+    )
+
+    messages: list[Any] = [
+        SystemMessage(content=build_reviewer_system_prompt()),
+        HumanMessage(content=prompt),
+    ]
+
+    if backend is not None and hasattr(llm, "bind_tools"):
+        ro_tools = _build_readonly_tools(backend)
+        tool_map = {t.name: t for t in ro_tools}
+        bound_llm = llm.bind_tools(ro_tools)
+        resp = None
+        for _ in range(6):
+            resp = bound_llm.invoke(messages)
+            token_tracker.record_usage(resp)
+            messages.append(resp)
+            tcalls = getattr(resp, "tool_calls", None) or []
+            if not tcalls:
+                break
+            for tc in tcalls:
+                t_obj = tool_map.get(tc.get("name"))
+                if not t_obj:
+                    t_out = f"未知只读工具: {tc.get('name')}"
+                else:
+                    try:
+                        t_out = t_obj.invoke(tc.get("args") or {})
+                    except Exception as exc:
+                        t_out = f"工具参数或执行错误: {exc}"
+                messages.append(ToolMessage(content=str(t_out)[:4000], tool_call_id=tc.get("id", "ro")))
+        if resp is None or getattr(resp, "tool_calls", None):
+            resp = llm.invoke(messages)
+            token_tracker.record_usage(resp)
+    else:
+        resp = llm.invoke(messages)
+        token_tracker.record_usage(resp)
+
+    content = (getattr(resp, "content", None) or "").strip()
+    parsed = parse_json_payload(content) if content else {}
+
+    if "passed" not in parsed:
+        reasoning_text = str((getattr(resp, "additional_kwargs", None) or {}).get("reasoning_content") or "").strip()
+        if reasoning_text:
+            r_parsed = parse_json_payload(reasoning_text)
+            if "passed" in r_parsed:
+                parsed = r_parsed
+                content = reasoning_text
+
+    if "passed" not in parsed:
+        force_msg = HumanMessage(
+            content='请立即停止思考，直接输出最终 JSON 裁决（不要输出任何思考过程或多余文本），格式严格为：{"passed": true, "report": "..."}'
+        )
+        retry_llm = llm
+        try:
+            from langchain_openai import ChatOpenAI
+            from app.core.llm import create_chat_llm
+            if isinstance(llm, ChatOpenAI):
+                retry_llm = create_chat_llm(temperature=0.0, streaming=False, thinking_mode=False)
+        except Exception:
+            retry_llm = llm
+        retry_resp = retry_llm.invoke([*messages, force_msg])
+        token_tracker.record_usage(retry_resp)
+        retry_content = (getattr(retry_resp, "content", None) or "").strip()
+        if retry_content:
+            content = retry_content
+            parsed = parse_json_payload(content)
+
+    passed = bool(parsed.get("passed", False))
+    report = str(parsed.get("report") or content).strip() or "ReviewerAgent 未能输出有效裁决报告"
+
+    msg = f"[ReviewerAgent] 走查结论: {'PASS' if passed else 'REJECT'} | {report[:120]}"
+    logs.append(msg)
+    if log_cb:
+        log_cb(msg)
+
+    return {
+        "review_passed": passed,
+        "review_report": report,
+        "logs": logs,
+        "token_usage": token_tracker.to_dict(),
+    }

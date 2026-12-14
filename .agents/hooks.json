@@ -1,0 +1,36 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "name": "ab-pilot-agent-hooks",
+  "version": "1.0.0",
+  "description": "Deterministic safety hooks and redline enforcement for ab-pilot agents",
+  "hooks": [
+    {
+      "id": "block-unauthorized-git-commit",
+      "event": "pre_run_command",
+      "description": "安全红线：严禁未经用户明确许可执行 git reset、git clean、git push（保护分支 main 亦严禁 AI 直接 commit）",
+      "pattern": "\\bgit\\s+(reset|clean|push)\\b",
+      "action": "block",
+      "message": "【安全红线阻断】严禁未经人类用户明确许可执行 git reset / clean / push！隔离特性 worktree 仅允许在测试通过后收口提交单个原子 commit，严禁直提 main。"
+    },
+    {
+      "id": "block-dangerous-physical-deletion",
+      "event": "pre_run_command",
+      "description": "安全底线：严禁私自物理销毁文件或目录 (如 rm -rf, drop, shred)",
+      "pattern": "\\b(rm\\s+(-[a-zA-Z0-9]*[rfRF][a-zA-Z0-9]*\\s+|--recursive\\s+)|drop\\b|shred\\b)",
+      "action": "block",
+      "message": "【安全底线阻断】严禁私自物理销毁文件与目录！遇到疑似废弃文件，AI 必须先列出清单向用户请示，经明确批准后方可清理。"
+    },
+    {
+      "id": "block-path-traversal-tools",
+      "event": "pre_tool_call",
+      "tools": ["write_file", "replace_in_file", "search_topic_memory", "record_memory"],
+      "description": "防范路径穿越：禁止操作包含 ../ 或跳出隔离目录的相对路径",
+      "parameter_patterns": {
+        "path": "\\.\\./",
+        "topic": "(/|\\\\|\\.\\.)"
+      },
+      "action": "block",
+      "message": "【沙箱防御阻断】禁止任何包含路径穿越 (../) 或非法目录分隔符的参数。"
+    }
+  ]
+}
