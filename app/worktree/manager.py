@@ -46,14 +46,14 @@ def capture_worktree_diff(worktree_path: Path, *, redact: bool = False) -> tuple
         check=True,
     )
     diff_proc = subprocess.run(
-        ["git", "-C", wt, "diff", "--", ".", *SENSITIVE_PATHSPEC],
+        ["git", "-C", wt, "diff", "HEAD", "--", ".", *SENSITIVE_PATHSPEC],
         capture_output=True,
         text=True,
         errors="replace",
         check=True,
     )
     names_proc = subprocess.run(
-        ["git", "-C", wt, "diff", "--name-only", "--", ".", *SENSITIVE_PATHSPEC],
+        ["git", "-C", wt, "diff", "--name-only", "HEAD", "--", ".", *SENSITIVE_PATHSPEC],
         capture_output=True,
         text=True,
         errors="replace",

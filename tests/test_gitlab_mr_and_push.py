@@ -119,6 +119,8 @@ def test_orchestrator_live_push_without_mr(tmp_path: Path, monkeypatch):
     subprocess.run(["git", "-C", str(seed), "commit", "-m", "init"], check=True, capture_output=True)
     subprocess.run(["git", "-C", str(seed), "push", "-u", "origin", "dev"], check=True, capture_output=True)
 
+    from app.core.config import settings
+    monkeypatch.setattr(settings, "GITLAB_PRIVATE_TOKEN", "placeholder_token")
     mr_called = []
     monkeypatch.setattr(
         "app.gitlab.merge_requests.GitLabMergeRequestService.create_or_update_merge_request",
@@ -176,3 +178,45 @@ def test_orchestrator_live_push_without_mr(tmp_path: Path, monkeypatch):
         ["git", "-C", str(remote_bare), "branch"], capture_output=True, text=True, check=True
     ).stdout
     assert task.target_branch in remote_branches
+
+
+def test_mr_service_assigns_project_maintainer_and_passes_labels(monkeypatch):
+    """验证 GitLab 12.x 下自动指派仓库管理员 assignee_id 并透传 labels"""
+    from types import SimpleNamespace
+    from app.gitlab.client import GitLabClient
+    from app.gitlab.merge_requests import GitLabMergeRequestService
+
+    created_payload: dict = {}
+
+    class _FakeMRs:
+        def create(self, payload):
+            created_payload.update(payload)
+            return SimpleNamespace(iid=12, web_url="https://gitlab.example.com/p/-/merge_requests/12", title=payload["title"])
+
+    class _FakeMembers:
+        def list(self, **kwargs):
+            return [
+                SimpleNamespace(id=1, username="abpilot-bot", access_level=40),
+                SimpleNamespace(id=2, username="liangwei", access_level=40),
+                SimpleNamespace(id=8, username="dev_guest", access_level=30),
+            ]
+
+    fake_project = SimpleNamespace(mergerequests=_FakeMRs(), members_all=_FakeMembers())
+    fake_gl = SimpleNamespace(
+        user=SimpleNamespace(username="abpilot-bot"),
+        projects=SimpleNamespace(get=lambda pid: fake_project),
+        users=SimpleNamespace(list=lambda **kw: []),
+    )
+    monkeypatch.setattr(GitLabClient, "get_client", classmethod(lambda cls: fake_gl))
+
+    res = GitLabMergeRequestService.create_merge_request(
+        project_id=29,
+        source_branch="1-feat-vdj",
+        target_branch="dev",
+        title="feat(vdj): directional",
+        reviewer_username="admin",
+        labels=["feat", "ai-coder"],
+    )
+    assert res["iid"] == 12
+    assert created_payload["assignee_id"] == 2
+    assert created_payload["labels"] == "feat,ai-coder"

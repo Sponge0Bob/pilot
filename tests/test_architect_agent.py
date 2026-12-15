@@ -769,6 +769,78 @@ def test_architect_agent_exhausts_rounds_with_zero_tool_calls_returns_fallback()
     assert "幻觉编造" not in decision.feedback_to_user
 
 
+def test_docker_runtime_probe_and_gate1_audit_summary(tmp_path):
+    """验证 Docker 镜像内部工具/模块探测、远端相对路径放行及 Gate 1 结构化核验清单日志"""
+    import subprocess
+    from unittest.mock import MagicMock, patch
+    from langchain_core.messages import AIMessage
+    from app.agents.evaluator.agent import RequirementArchitectAgent
+    from app.agents.evaluator.tools import check_runtime_environment
+    from app.evaluator.precheck import TaskPrecheckService
+
+    # 1. Stage 2 对本地不存在的远端仓库相对路径应交由 Stage 3 核验，不误杀
+    exists, readable, valid, err = TaskPrecheckService.check_test_data("tests/fixtures/remote_only.json", repo_base_dir=tmp_path)
+    assert (exists, readable, valid, err) == (True, True, True, None)
+
+    # 2. Docker 镜像内部工具与 Python 模块探查（不回退宿主机）
+    def fake_run(cmd, **kwargs):
+        if "inspect" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout="[{}]", stderr="")
+        if "command -v" in " ".join(cmd):
+            if "pytest" in " ".join(cmd):
+                return subprocess.CompletedProcess(cmd, 0, stdout="/usr/local/bin/pytest\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout='{"django": true, "missing_pkg": false}\n', stderr="")
+
+    with patch("app.agents.evaluator.tools.env_tools._resolve_host_binary", return_value="/usr/bin/docker"), \
+         patch("app.agents.evaluator.tools.env_tools.subprocess.run", side_effect=fake_run):
+        res_docker = check_runtime_environment.invoke({
+            "target_env": "docker:my-bio:v1",
+            "tools": ["pytest", "nonexistent_tool"],
+            "python_modules": ["django", "missing_pkg"],
+        })
+    assert "Docker 镜像 `my-bio:v1` 内工具 `pytest` 已就绪" in res_docker
+    assert "Docker 镜像 `my-bio:v1` 内 Python 模块 `django` 已安装" in res_docker
+    assert "[ENV_MISMATCH] Docker 镜像 `my-bio:v1` 内未找到工具 `nonexistent_tool`" in res_docker
+    assert "[ENV_MISMATCH] Docker 镜像 `my-bio:v1` 缺少所需 Python 模块 `missing_pkg`" in res_docker
+
+    # 3. ArchitectAgent 应汇总生成 [GATE 1 路径与环境核验清单]
+    agent = RequirementArchitectAgent(max_tool_iterations=3)
+    agent.llm_with_tools = MagicMock()
+    agent.llm_with_tools.invoke.side_effect = [
+        AIMessage(
+            content="",
+            tool_calls=[{"name": "check_filesystem_path", "args": {"path_str": str(tmp_path)}, "id": "call_fs_1"}],
+        ),
+        AIMessage(
+            content="""{
+                "risk_level": 1,
+                "risk_level_name": "LEVEL_1_LOW",
+                "risk_analysis": "路径已核验",
+                "can_proceed_to_issue": true,
+                "feedback_to_user": "通过",
+                "architect_notes": "已核验",
+                "impacted_files": ["app/web/views.py"],
+                "suggested_labels": ["doing"],
+                "path_rewrites": [{"from": "/data/out", "to": "./output", "reason": "收敛输出路径"}]
+            }""",
+            tool_calls=[],
+        ),
+    ]
+    decision = agent.analyze_and_architect(
+        project_id=29,
+        base_branch="dev",
+        title="feat: 测试 Gate 1 核验清单日志",
+        raw_markdown="## 一、需求背景与目标\n写入 /data/out/res.txt",
+    )
+    assert decision.can_proceed_to_issue is True
+    logs_text = "\n".join(agent.last_execution_logs)
+    assert "[GATE 1 AUDIT]" in logs_text
+    assert "[HOST_PATH]" in logs_text
+    assert "[PATH_REWRITE] `/data/out` -> `./output`" in logs_text
+
+
+
 
 
 

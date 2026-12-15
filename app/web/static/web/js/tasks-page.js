@@ -87,6 +87,27 @@
         delBtn.setAttribute('data-task-status', task.status);
       }
 
+      const existingMrLink = actionWrap.querySelector('.btn-mr-link');
+      const safeMrUrl = (task.gitlab_mr_url && /^https?:\/\//i.test(task.gitlab_mr_url)) ? task.gitlab_mr_url : '';
+      if (safeMrUrl) {
+        if (!existingMrLink) {
+          const mrLink = document.createElement('a');
+          mrLink.href = safeMrUrl;
+          mrLink.target = '_blank';
+          mrLink.rel = 'noopener noreferrer';
+          mrLink.className = 'btn-action-subtle btn-mr-link';
+          mrLink.title = '打开 GitLab Merge Request';
+          mrLink.style.cssText = 'color: var(--indigo); font-weight: 700; text-decoration: none;';
+          mrLink.textContent = `MR !${task.gitlab_mr_iid || ''} ↗`;
+          actionWrap.insertBefore(mrLink, actionWrap.firstChild);
+        } else {
+          existingMrLink.href = safeMrUrl;
+          existingMrLink.textContent = `MR !${task.gitlab_mr_iid || ''} ↗`;
+        }
+      } else if (existingMrLink) {
+        existingMrLink.remove();
+      }
+
       const existingRetryBtn = actionWrap.querySelector('.btn-retry-task');
       if (task.status === 'FAILED' || task.status === 'NEEDS_HUMAN' || task.status === 'SUCCESS') {
         const retryLabel = task.status === 'SUCCESS' ? '重新编码' : '重试编码';
@@ -106,13 +127,83 @@
       }
     }
 
+    const STORAGE_KEY_PROJECT = 'abpilot_tasks_selected_project_id';
     const filterForm = document.getElementById('taskFilterForm');
     if (filterForm) {
+      const urlParams = new URLSearchParams(window.location.search);
+      const projectInput = filterForm.querySelector('input[name="project_id"]');
+
+      function getValidOptionSet() {
+        return new Set(
+          Array.from(filterForm.querySelectorAll('.task-dropdown-item'))
+            .map(el => el.getAttribute('data-value') || '')
+            .filter(Boolean)
+        );
+      }
+
+      if (urlParams.has('project_id')) {
+        const curPid = (urlParams.get('project_id') || '').trim();
+        try {
+          if (curPid) {
+            localStorage.setItem(STORAGE_KEY_PROJECT, curPid);
+          } else {
+            localStorage.removeItem(STORAGE_KEY_PROJECT);
+          }
+        } catch (_e) {}
+      } else {
+        try {
+          const savedRaw = (localStorage.getItem(STORAGE_KEY_PROJECT) || '').trim();
+          if (savedRaw) {
+            const validSet = getValidOptionSet();
+            const validIds = savedRaw.split(',').map(s => s.trim()).filter(id => validSet.has(id));
+            if (validIds.length > 0) {
+              urlParams.set('project_id', validIds.join(','));
+              window.location.replace(`${window.location.pathname}?${urlParams.toString()}`);
+              return;
+            }
+            localStorage.removeItem(STORAGE_KEY_PROJECT);
+          }
+        } catch (_e) {}
+      }
+
       const dropdowns = filterForm.querySelectorAll('.task-dropdown');
+      const initialVal = projectInput ? projectInput.value : '';
+
+      function applyAndSubmit(val) {
+        if (projectInput) {
+          projectInput.value = val;
+        }
+        try {
+          if (val) {
+            localStorage.setItem(STORAGE_KEY_PROJECT, val);
+          } else {
+            localStorage.removeItem(STORAGE_KEY_PROJECT);
+          }
+        } catch (_e) {}
+        filterForm.submit();
+      }
+
       dropdowns.forEach(dd => {
         const trigger = dd.querySelector('.task-dropdown-trigger');
-        const filterName = dd.getAttribute('data-filter-name');
-        const hiddenInput = filterForm.querySelector(`input[name="${filterName}"]`);
+        const allItem = dd.querySelector('.task-dropdown-item[data-value=""]');
+        const repoItems = Array.from(dd.querySelectorAll('.task-dropdown-item')).filter(
+          el => (el.getAttribute('data-value') || '') !== ''
+        );
+        const applyBtn = dd.querySelector('.task-dropdown-apply');
+
+        function syncSelectionState() {
+          const selected = repoItems
+            .filter(el => el.classList.contains('is-selected'))
+            .map(el => el.getAttribute('data-value'));
+          if (allItem) {
+            allItem.classList.toggle('is-selected', selected.length === 0);
+          }
+          if (projectInput) {
+            projectInput.value = selected.join(',');
+          }
+          return selected;
+        }
+
         if (trigger) {
           trigger.addEventListener('click', (e) => {
             e.stopPropagation();
@@ -121,21 +212,48 @@
             if (!isOpen) dd.classList.add('open');
           });
         }
-        dd.querySelectorAll('.task-dropdown-item').forEach(item => {
+
+        const menu = dd.querySelector('.task-dropdown-menu');
+        if (menu) {
+          menu.addEventListener('click', (e) => e.stopPropagation());
+        }
+
+        if (allItem) {
+          allItem.addEventListener('click', () => applyAndSubmit(''));
+        }
+
+        repoItems.forEach(item => {
           item.addEventListener('click', () => {
-            if (hiddenInput) {
-              hiddenInput.value = item.getAttribute('data-value') || '';
-            }
-            filterForm.submit();
+            item.classList.toggle('is-selected');
+            syncSelectionState();
           });
         });
+
+        if (applyBtn) {
+          applyBtn.addEventListener('click', () => {
+            const selected = syncSelectionState();
+            applyAndSubmit(selected.join(','));
+          });
+        }
       });
-      document.addEventListener('click', () => {
-        dropdowns.forEach(dd => dd.classList.remove('open'));
-      });
+
+      function closeAndApplyIfChanged() {
+        let hadOpen = false;
+        dropdowns.forEach(dd => {
+          if (dd.classList.contains('open')) {
+            hadOpen = true;
+            dd.classList.remove('open');
+          }
+        });
+        if (hadOpen && projectInput && projectInput.value !== initialVal) {
+          applyAndSubmit(projectInput.value);
+        }
+      }
+
+      document.addEventListener('click', closeAndApplyIfChanged);
       document.addEventListener('keydown', (e) => {
         if (e.key === 'Escape') {
-          dropdowns.forEach(dd => dd.classList.remove('open'));
+          closeAndApplyIfChanged();
         }
       });
     }

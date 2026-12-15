@@ -6,7 +6,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>我的任务 - ab-pilot AI 自主编程流水线</title>
   <link rel="icon" type="image/svg+xml" href="{% static 'web/favicon.svg' %}">
-  <link rel="stylesheet" href="{% static 'web/css/stratisvibe.css' %}?v=20261214b">
+  <link rel="stylesheet" href="{% static 'web/css/stratisvibe.css' %}?v=20261214c">
   <script src="{% static 'web/js/marked.min.js' %}"></script>
 </head>
 <body>
@@ -55,7 +55,6 @@
         </div>
         <form method="get" action="{% url 'tasks' %}" id="taskFilterForm" class="task-filter-form">
           <input type="hidden" name="project_id" value="{{ selected_project_id }}">
-          <input type="hidden" name="status" value="{{ selected_status }}">
 
           <div class="task-dropdown" data-filter-name="project_id">
             <button type="button" class="task-dropdown-trigger{% if selected_project_id %} is-active{% endif %}">
@@ -63,29 +62,20 @@
               <svg class="task-dropdown-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
             </button>
             <div class="task-dropdown-menu">
-              <button type="button" class="task-dropdown-item{% if not selected_project_id %} is-selected{% endif %}" data-value="">全部仓库</button>
+              <button type="button" class="task-dropdown-item{% if not selected_project_ids %} is-selected{% endif %}" data-value="">
+                <span>全部仓库</span>
+              </button>
               {% for opt in project_options %}
-              <button type="button" class="task-dropdown-item{% if selected_project_id == opt.id|stringformat:'s' %} is-selected{% endif %}" data-value="{{ opt.id }}">{{ opt.name }}</button>
+              <button type="button" class="task-dropdown-item{% if opt.id|stringformat:'s' in selected_project_ids %} is-selected{% endif %}" data-value="{{ opt.id }}">
+                <span>{{ opt.name }}</span>
+                <span class="task-dropdown-check">✓</span>
+              </button>
               {% endfor %}
+              <div class="task-dropdown-footer">
+                <button type="button" class="btn-main btn-sm task-dropdown-apply" style="width: 100%; padding: 5px 10px; font-size: 12px;">确定</button>
+              </div>
             </div>
           </div>
-
-          <div class="task-dropdown" data-filter-name="status">
-            <button type="button" class="task-dropdown-trigger{% if selected_status %} is-active{% endif %}">
-              <span>{{ selected_status_label }}</span>
-              <svg class="task-dropdown-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
-            </button>
-            <div class="task-dropdown-menu">
-              <button type="button" class="task-dropdown-item{% if not selected_status %} is-selected{% endif %}" data-value="">全部状态</button>
-              {% for value, label in filter_status_choices %}
-              <button type="button" class="task-dropdown-item{% if selected_status == value %} is-selected{% endif %}" data-value="{{ value }}">{{ label }}</button>
-              {% endfor %}
-            </div>
-          </div>
-
-          {% if selected_project_id or selected_status %}
-          <a href="{% url 'tasks' %}" class="btn-action-subtle">重置</a>
-          {% endif %}
         </form>
       </div>
 
@@ -191,6 +181,11 @@
               </td>
               <td style="text-align: right; white-space: nowrap;">
                 <div style="display: inline-flex; align-items: center; gap: 6px; justify-content: flex-end;">
+                  {% if task.gitlab_mr_url %}
+                  <a href="{{ task.gitlab_mr_url }}" target="_blank" rel="noopener noreferrer" class="btn-action-subtle btn-mr-link" title="打开 GitLab Merge Request" style="color: var(--indigo); font-weight: 700; text-decoration: none;">
+                    MR !{{ task.gitlab_mr_iid|default:"" }} ↗
+                  </a>
+                  {% endif %}
                   <button type="button" class="btn-debug-log btn-action-debug" data-task-id="{{ task.id }}" title="查看 AI 工具调用轨迹与结构化裁决日志">
                     调试日志
                   </button>
@@ -235,7 +230,7 @@
 
   <!-- 交互与 CI/CD 实时轮询脚本 -->
   <script src="{% static 'web/js/common.js' %}?v=20261209a"></script>
-  <script src="{% static 'web/js/tasks-page.js' %}?v=20261214b"></script>
+  <script src="{% static 'web/js/tasks-page.js' %}?v=20261214d"></script>
   <script src="{% static 'web/js/debug-log-viewer.js' %}?v=20261211c"></script>
   <script src="{% static 'web/js/tasks-board.js' %}?v=20261210e"></script>
 

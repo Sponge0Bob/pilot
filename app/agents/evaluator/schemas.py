@@ -1,7 +1,7 @@
 """
 schemas.py - 架构师智能体的 Pydantic 输入与输出契约
 """
-from typing import Optional, List
+from typing import Optional, List, Dict
 from pydantic import BaseModel, Field
 
 
@@ -45,3 +45,59 @@ class ArchitectDecision(BaseModel):
         default_factory=list,
         description="建议在 GitLab Issue 绑定的标准标签列表"
     )
+    path_rewrites: List[Dict[str, str]] = Field(
+        default_factory=list,
+        description="越界输出/临时路径自动收敛映射列表，每项为 {'from': '/data/out', 'to': './output', 'reason': '...'}"
+    )
+
+
+_PROTECTED_PATH_MARKERS = ("/.venv", "/venv", "/conda/", "/envs/", "/bin/python", "/bin/pytest")
+_PROTECTED_LINE_PREFIXES = ("【运行环境】", "【测试输入", "【输入数据", "【输入路径")
+
+
+def apply_path_rewrites(
+    raw_markdown: str,
+    path_rewrites: Optional[List[Dict[str, str]]],
+) -> tuple[str, List[Dict[str, str]]]:
+    """确定性将越界输出/临时绝对路径安全替换为工作区相对路径（保护真实运行环境与测试输入路径不被误改）"""
+    if not raw_markdown or not path_rewrites:
+        return raw_markdown, []
+
+    valid_rules: List[tuple[str, str, str]] = []
+    for item in path_rewrites:
+        if not isinstance(item, dict):
+            continue
+        src = str(item.get("from") or "").strip().strip("`\"'")
+        dst = str(item.get("to") or "").strip().strip("`\"'")
+        reason = str(item.get("reason") or "工作区外输出/临时路径收敛至隔离目录").strip()
+        if not src or not dst or src == dst:
+            continue
+        if not (src.startswith("/") or src.startswith("~/")) or src == "/":
+            continue
+        if any(marker in src for marker in _PROTECTED_PATH_MARKERS):
+            continue
+        # 目标必须是安全的工作区相对路径，禁止绝对路径与路径穿越
+        if dst.startswith(("/", "~")) or ".." in dst.replace("\\", "/").split("/"):
+            continue
+        normalized_dst = dst if dst.startswith("./") else f"./{dst.lstrip('./')}"
+        valid_rules.append((src, normalized_dst, reason))
+
+    if not valid_rules:
+        return raw_markdown, []
+
+    lines = raw_markdown.splitlines(keepends=True)
+    applied_map: Dict[tuple[str, str], str] = {}
+    new_lines: List[str] = []
+    for line in lines:
+        if any(marker in line for marker in _PROTECTED_LINE_PREFIXES):
+            new_lines.append(line)
+            continue
+        updated_line = line
+        for src, normalized_dst, reason in valid_rules:
+            if src in updated_line:
+                updated_line = updated_line.replace(src, normalized_dst)
+                applied_map[(src, normalized_dst)] = reason
+        new_lines.append(updated_line)
+
+    applied = [{"from": k[0], "to": k[1], "reason": r} for k, r in applied_map.items()]
+    return "".join(new_lines), applied

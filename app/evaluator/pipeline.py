@@ -63,9 +63,9 @@ class TaskAdmissionPipeline:
 
         # 1. 结构化解析
         spec = self.precheck_service.parse_task_markdown(raw_md=raw_markdown, title=title)
-        trace_lines.append(
-            f"[STAGE 1: PARSE] 测试路径={spec.test_input_path or '未声明'} | 验证命令={spec.test_command or '未声明'}"
-        )
+        trace_lines.append(f"[STAGE 1: PARSE] input={spec.test_input_path or '-'}")
+        if spec.test_command:
+            trace_lines.append(f"[STAGE 1: PARSE] cmd={spec.test_command}")
 
         # 2. 物理探查 (零 LLM 消耗，毫秒级快速失败机制)
         precheck = self.precheck_service.execute_precheck(
@@ -75,9 +75,13 @@ class TaskAdmissionPipeline:
             repo_base_dir=repo_dir,
             runtime_env=norm_env,
         )
-        trace_lines.append(
-            f"[STAGE 2: PRECHECK] passed={precheck.passed} | branch_exists={precheck.branch_exists} | test_data_exists={precheck.test_data_exists} | runtime_env_valid={precheck.runtime_env_valid}"
-        )
+        data_ok = precheck.test_data_exists and precheck.test_data_readable and precheck.test_data_valid
+        trace_lines.extend([
+            f"[STAGE 2: PRECHECK] {'PASS' if precheck.passed else 'BLOCKED'}",
+            f"  - [{'OK' if precheck.branch_exists else 'MISSING'}] branch: {base_branch}",
+            f"  - [{'OK' if data_ok else 'MISSING'}] input: {spec.test_input_path or '-'}",
+            f"  - [{'OK' if precheck.runtime_env_valid else 'ENV_MISMATCH'}] env: {env_label}",
+        ])
 
         if not precheck.passed:
             logger.warning(f"任务书物理探查未通过，快速拦截建单: {precheck.error_message}")

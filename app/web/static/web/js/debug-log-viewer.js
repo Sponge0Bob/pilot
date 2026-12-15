@@ -14,16 +14,16 @@
   function classifyLine(line) {
     const t = line.trim();
     if (
-      /沙箱安全拦截:|Traceback \(most recent call last\):|\[(?:ERROR|RECOVERY)\]|\[TestRunner\]\s*(?:测试失败|运行环境\/版本受阻)/.test(t) ||
+      /沙箱安全拦截:|Traceback \(most recent call last\):|\[(?:ERROR|RECOVERY|MISSING|ENV_MISMATCH|WORKTREE_RISK|ENV GATE BLOCKED|STAGE 2: BLOCKED)\]|【物理探查结果:\s*不存在】|\[TestRunner\]\s*(?:测试失败|运行环境\/版本受阻)/.test(t) ||
       /^\[\d{2}:\d{2}:\d{2}\]\s*(?:\[ROUND\s+\d+\]\s*)?(?:拦截|失败|异常|超时)/.test(t) ||
       /^(?:NameError|OperationalError|ValueError|TypeError|RuntimeError|KeyError|AttributeError|ImportError|SyntaxError|TimeoutError|AssertionError|Error|FAILED):/.test(t)
     ) {
       return 'error';
     }
-    if (/\[STAGE\s+\d|\[STAGE\s+2\s+TOKEN\s+USAGE\]|\[TOKEN\s+USAGE\]|\[FINALIZE\]|\[Planner\]|\[Reviewer\]|\[Reflector\]|\[TestRunner\]/i.test(t)) {
+    if (/\[STAGE\s+\d|\[GATE\s+1\s+AUDIT\]|\[GATE\s+1\s+路径与环境核验清单\]|\[OK\]|\[DECISION\]|\[STAGE\s+2\s+TOKEN\s+USAGE\]|\[TOKEN\s+USAGE\]|\[FINALIZE\]|\[Planner\]|\[Reviewer\]|\[Reflector\]|\[TestRunner\]/i.test(t)) {
       return 'stage';
     }
-    if (/\[Agent->Tool\]|\[Tool<-/i.test(t)) {
+    if (/\[Agent->Tool\]|\[Tool<-|->\s*CALL\s|<-\s*RESULT\s|\[(?:HOST_PATH|REPO_FILE|RUNTIME_ENV|HOST_ENV_DISCOVERY|PATH_REWRITE)\]/i.test(t)) {
       return 'tool';
     }
     if (/\[Agent思考\]/i.test(t)) {

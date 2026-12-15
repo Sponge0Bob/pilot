@@ -11,13 +11,48 @@ from app.agents.coder.state import CoderGraphState
 from app.worktree.security import run_sandboxed_command
 
 _CHAPTER_3_RE = re.compile(
-    r"##+\s*(?:3[\.、\s]*|三[\.、\s]*)?.*?(?:测试|验证).*?\n(.*?)(?=\n##+\s|\Z)",
-    re.DOTALL | re.IGNORECASE,
+    r"^##+\s+(?:[34][\.、\s]*|[三四][\.、\s]*)?[^\n]*(?:测试|验证|验收)[^\n]*\n(.*?)(?=\n##(?!#)\s|\Z)",
+    re.DOTALL | re.MULTILINE | re.IGNORECASE,
 )
 _CODE_BLOCK_RE = re.compile(r"```(?:bash|sh|shell|zsh)?\s*\n(.*?)\n```", re.DOTALL | re.IGNORECASE)
 _INLINE_CMD_RE = re.compile(
-    r"`((?:uv\s+run\s+[^\s`]+|conda\s+run\s+[^\s`]+|mamba\s+run\s+[^\s`]+|poetry\s+run\s+[^\s`]+|pytest|python3?\s+-m\s+[^\s`]+|cargo\s+test|npm\s+test|pnpm\s+test|go\s+test|make\s+test|python3?\s+[^\s`]+)[^`]*)`"
+    r"`((?:uv\s+run\s+[^\s`]+|conda\s+run\s+[^\s`]+|mamba\s+run\s+[^\s`]+|poetry\s+run\s+[^\s`]+|docker\s+run\s+[^\s`]+|pytest|python3?\s+-m\s+[^\s`]+|cargo\s+test|npm\s+test|pnpm\s+test|go\s+test|make\s+test|python3?\s+[^\s`]+)[^`]*)`"
 )
+
+_COMPILED_NON_PY_EXTS = (".rs", ".go", ".c", ".cc", ".cpp", ".h", ".hpp", ".java", ".kt")
+_JS_TS_EXTS = (".ts", ".tsx", ".js", ".jsx")
+
+
+def _has_non_python_source_changes(changed_files: list[str], worktree_path: Path | None = None) -> bool:
+    files = [str(f).lower() for f in (changed_files or [])]
+    if any(f.endswith(_COMPILED_NON_PY_EXTS) for f in files):
+        return True
+    if any(f.endswith(_JS_TS_EXTS) for f in files):
+        has_pkg = worktree_path is not None and (worktree_path / "package.json").exists()
+        has_py = any(f.endswith(".py") for f in files)
+        return has_pkg or not has_py
+    return False
+
+
+def _is_python_only_commands(commands: list[str]) -> bool:
+    if not commands:
+        return True
+    py_prefixes = (
+        "python",
+        "python3",
+        "pytest",
+        "uv run pytest",
+        "uv run python",
+        "conda run ",
+        "poetry run ",
+    )
+    for c in commands:
+        low = c.strip().lower()
+        if not any(low.startswith(p) for p in py_prefixes):
+            return False
+        if low.startswith(("conda run ", "poetry run ")) and "pytest" not in low and "python" not in low:
+            return False
+    return True
 
 _MISSING_ENV_HINTS = (
     "command not found",
@@ -27,10 +62,10 @@ _MISSING_ENV_HINTS = (
 
 
 def extract_test_commands(task_markdown: str, worktree_path: Path) -> list[str]:
-    """优先从 Task.md 第 3 章提取声明的测试命令，其次自动探测仓库测试框架"""
+    """优先从 Task.md 第 3/4 章提取声明的测试命令，其次自动探测仓库测试框架"""
     commands: list[str] = []
-    sec_match = _CHAPTER_3_RE.search(task_markdown or "")
-    search_scope = sec_match.group(1) if sec_match else (task_markdown or "")
+    sec_scopes = [m.group(1) for m in _CHAPTER_3_RE.finditer(task_markdown or "")]
+    search_scope = "\n".join(sec_scopes) if sec_scopes else (task_markdown or "")
 
     for block in _CODE_BLOCK_RE.findall(search_scope):
         for line in block.splitlines():
@@ -44,7 +79,7 @@ def extract_test_commands(task_markdown: str, worktree_path: Path) -> list[str]:
     if not commands:
         for inline in _INLINE_CMD_RE.findall(search_scope):
             cmd = inline.strip()
-            if cmd and cmd not in commands:
+            if cmd and cmd not in commands and not any(cmd in existing for existing in commands):
                 commands.append(cmd)
 
     if commands:
@@ -53,6 +88,10 @@ def extract_test_commands(task_markdown: str, worktree_path: Path) -> list[str]:
     # 自动探测仓库测试框架
     if (worktree_path / "Cargo.toml").exists():
         return ["cargo test"]
+    nested_cargo = sorted(worktree_path.glob("*/Cargo.toml")) + sorted(worktree_path.glob("crates/*/Cargo.toml"))
+    if nested_cargo:
+        rel_manifest = nested_cargo[0].relative_to(worktree_path).as_posix()
+        return [f"cargo test --manifest-path {rel_manifest}"]
     if (worktree_path / "go.mod").exists():
         return ["go test ./..."]
     if (worktree_path / "package.json").exists():
@@ -103,18 +142,49 @@ def _run_static_fallback(worktree_path: Path) -> tuple[bool, str]:
     return True, "[静态降级校验] 未检测到目标运行时且无 Python 源码，已标记为 Draft 人工走查。"
 
 
+def _sanitize_declared_commands(commands: list[str]) -> list[str]:
+    """过滤试图用 || true / ; true 掩盖失败退出码的声明命令"""
+    cleaned: list[str] = []
+    for raw in commands:
+        cmd = str(raw).strip()
+        if not cmd:
+            continue
+        if re.search(r"(?:\|\||;)\s*(?:true|:)\b|\|\|\s*exit\s+0\b", cmd):
+            continue
+        if cmd not in cleaned:
+            cleaned.append(cmd)
+    return cleaned
+
+
 def test_runner_node(
     state: CoderGraphState,
     log_cb: Callable[[str], None] | None = None,
 ) -> dict:
     wt_path = Path(state["worktree_path"])
     logs = list(state.get("logs") or [])
-    declared = [str(c).strip() for c in (state.get("declared_test_commands") or []) if str(c).strip()]
+    declared = _sanitize_declared_commands(state.get("declared_test_commands") or [])
     base_commands = extract_test_commands(state.get("task_markdown", ""), wt_path)
     commands: list[str] = []
     for cmd in (*base_commands, *declared):
         if cmd and cmd not in commands:
             commands.append(cmd)
+
+    changed_files = state.get("changed_files") or []
+    if _has_non_python_source_changes(changed_files, wt_path) and _is_python_only_commands(commands):
+        mismatch_msg = (
+            "[TestRunner] 检测到修改了非 Python 源码（如 .rs/.go/.ts），"
+            f"但待执行命令仅包含 Python 检查 ({commands})，拒绝跨语言误判放行！"
+        )
+        logs.append(mismatch_msg)
+        if log_cb:
+            log_cb(mismatch_msg)
+        return {
+            "test_passed": False,
+            "test_output": mismatch_msg,
+            "env_issue": False,
+            "is_draft_mr": False,
+            "logs": logs,
+        }
 
     if not commands:
         ok, static_out = _run_static_fallback(wt_path)

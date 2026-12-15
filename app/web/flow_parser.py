@@ -227,15 +227,25 @@ def _build_stage1_nodes(
     has_stage2: bool,
 ) -> list[dict[str, Any]]:
     """构建单次 Stage 1 评估的节点列表"""
-    precheck_logs = [ln for ln in s1_lines if "[STAGE 1" in ln or "前置" in ln or "precheck" in ln.lower()]
+    precheck_logs = [
+        ln for ln in s1_lines
+        if any(k in ln for k in ("[STAGE 1", "[STAGE 2: PRECHECK", "[STAGE 2: BLOCKED", "] branch:", "] input:", "] env:"))
+    ]
     arch_logs = [
         ln for ln in s1_lines
-        if any(k in ln for k in ("[STAGE 2", "[STAGE 3", "[AGENT INIT]", "[Agent->", "[Tool<-", "[Agent思考]", "第 "))
+        if any(
+            k in ln
+            for k in (
+                "[STAGE 3", "[AGENT INIT]", "[ROUND ", "-> CALL ", "<- RESULT ",
+                "[GATE 1", "[ENV GATE", "[TOKEN USAGE]", "[DECISION]",
+                "[Agent->", "[Tool<-", "[Agent思考]",
+            )
+        )
     ]
     issue_logs = [ln for ln in s1_lines if "[STAGE 4" in ln or "ISSUE" in ln.upper()]
 
     if not is_latest:
-        precheck_ok = any("通过" in ln for ln in precheck_logs) or bool(arch_logs)
+        precheck_ok = any("PASS" in ln or "通过" in ln for ln in precheck_logs) or bool(arch_logs)
         precheck_state = "done" if precheck_ok else "failed"
         precheck_sum = "分支与格式校验通过" if precheck_ok else "前置检查未通过"
         arch_state = "failed" if arch_logs else "pending"
@@ -258,12 +268,23 @@ def _build_stage1_nodes(
             precheck_state = "pending"
             precheck_sum = "等待执行"
 
-        risk_name = str(eval_res.get("risk_level_name") or eval_res.get("risk_level") or "").strip()
-        can_issue = eval_res.get("can_proceed_to_issue")
+        dec = eval_res.get("decision") if isinstance(eval_res.get("decision"), dict) else {}
+        risk_name = str(
+            eval_res.get("risk_level_name")
+            or dec.get("risk_level_name")
+            or eval_res.get("risk_level")
+            or dec.get("risk_level")
+            or ""
+        ).strip()
+        can_issue = (
+            eval_res.get("can_proceed_to_issue")
+            if "can_proceed_to_issue" in eval_res
+            else dec.get("can_proceed_to_issue")
+        )
         if status == "REJECTED" and (arch_logs or can_issue is False):
             arch_state = "failed"
             arch_sum = risk_name or "准入评估驳回"
-        elif can_issue is True or task.gitlab_issue_iid or has_stage2:
+        elif can_issue is True or status == "CONFIRMING" or task.gitlab_issue_iid or has_stage2:
             arch_state = "done"
             arch_sum = risk_name or "评估通过"
         elif status == "EVALUATING" and arch_logs:
@@ -299,7 +320,7 @@ def _build_stage1_nodes(
             "id": "architect",
             "title": "架构师审查",
             "state": arch_state,
-            "count": len([ln for ln in arch_logs if "[Agent->" in ln]) or (1 if arch_state != "pending" else 0),
+            "count": len([ln for ln in arch_logs if "[Agent->" in ln or "-> CALL " in ln]) or (1 if arch_state != "pending" else 0),
             "summary": arch_sum,
             "logs": arch_logs or [arch_sum],
         },

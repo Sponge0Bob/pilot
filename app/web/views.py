@@ -224,11 +224,15 @@ def _apply_task_filters(queryset, request):
     """
     raw_project_id = request.GET.get("project_id", "").strip()
     if raw_project_id:
+        parts = [p.strip() for p in raw_project_id.split(",") if p.strip()]
         try:
-            project_id_int = int(raw_project_id)
+            project_ids = [int(p) for p in parts]
         except (ValueError, TypeError):
             return queryset, f"无效的 project_id 参数: {raw_project_id}"
-        queryset = queryset.filter(project_id=project_id_int)
+        if len(project_ids) == 1:
+            queryset = queryset.filter(project_id=project_ids[0])
+        elif project_ids:
+            queryset = queryset.filter(project_id__in=project_ids)
 
     raw_status = request.GET.get("status", "").strip()
     if raw_status:
@@ -292,10 +296,15 @@ def tasks_view(request):
         (TaskStatus.REJECTED.value, "评估驳回"),
         (TaskStatus.FAILED.value, "任务失败"),
     ]
-    selected_project_label = next(
-        (opt["name"] for opt in project_options if str(opt["id"]) == selected_project_id),
-        "全部仓库",
-    )
+    selected_project_ids = [p.strip() for p in selected_project_id.split(",") if p.strip()]
+    opt_name_map = {str(opt["id"]): opt["name"] for opt in project_options}
+    matched_names = [opt_name_map[pid] for pid in selected_project_ids if pid in opt_name_map]
+    if len(matched_names) == 1:
+        selected_project_label = matched_names[0]
+    elif len(matched_names) > 1:
+        selected_project_label = f"已选 {len(matched_names)} 个仓库"
+    else:
+        selected_project_label = "全部仓库"
     selected_status_label = dict(filter_status_choices).get(
         selected_status,
         dict(TaskStatus.choices).get(selected_status, "全部状态"),
@@ -307,6 +316,7 @@ def tasks_view(request):
         'active_menu': 'tasks',
         'project_options': project_options,
         'selected_project_id': selected_project_id,
+        'selected_project_ids': selected_project_ids,
         'selected_project_label': selected_project_label,
         'selected_status': selected_status,
         'selected_status_label': selected_status_label,

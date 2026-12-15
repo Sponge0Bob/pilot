@@ -34,7 +34,8 @@ class PrecheckResult(BaseModel):
 
     @property
     def error_message(self) -> Optional[str]:
-        return self.branch_error or self.test_data_error or self.runtime_env_error
+        errors = [e for e in (self.branch_error, self.test_data_error, self.runtime_env_error) if e]
+        return "\n".join(errors) if errors else None
 
 
 class TaskEvaluationResult(BaseModel):

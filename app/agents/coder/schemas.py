@@ -17,6 +17,7 @@ class CoderResult:
     is_draft_mr: bool = False        # True 表示缺目标运行环境，仅完成静态编译与 Review
     summary: str = ""
     review_report: str = ""          # ReviewerAgent 的独立走查意见
+    test_output: str = ""            # TestRunner 沙箱实际测试输出
     escalation_reason: str = ""      # NEEDS_HUMAN 时的结构化诊断
     compacted_memory: str = ""       # 跨轮/跨重试工作记忆摘要
     loop_count: int = 0

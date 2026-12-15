@@ -211,6 +211,7 @@ def test_orchestrator_pushes_and_creates_mr_to_selected_base_branch(tmp_path: Pa
     """验证 Stage 2 推送分支后自动向用户选择的 base_branch 发起/更新 MR 并落库"""
     from app.agents.coder.schemas import CoderResult, CoderStatus
     from app.core.config import settings
+    from app.gitlab.issues import GitLabIssueService
     from app.gitlab.merge_requests import GitLabMergeRequestService
     from app.pipeline.orchestrator import PipelineDispatcher
 
@@ -230,12 +231,18 @@ def test_orchestrator_pushes_and_creates_mr_to_selected_base_branch(tmp_path: Pa
     monkeypatch.setattr(settings, "GITLAB_PRIVATE_TOKEN", "real-test-token")
 
     captured_mr: dict = {}
+    captured_notes: list[tuple[int, int, str]] = []
 
     def _fake_mr(**kwargs):
         captured_mr.update(kwargs)
         return {"iid": 88, "web_url": "https://gitlab.example.com/team/demo/-/merge_requests/88", "title": kwargs["title"]}
 
+    def _fake_note(project_id, issue_iid, body):
+        captured_notes.append((project_id, issue_iid, body))
+        return True
+
     monkeypatch.setattr(GitLabMergeRequestService, "create_or_update_merge_request", staticmethod(_fake_mr))
+    monkeypatch.setattr(GitLabIssueService, "add_issue_note", staticmethod(_fake_note))
 
     class _EditRunner:
         def run(self, worktree_path, task_markdown, **kwargs):
@@ -246,9 +253,10 @@ def test_orchestrator_pushes_and_creates_mr_to_selected_base_branch(tmp_path: Pa
                 changed_files=["app.py"],
                 summary="更新 x = 2",
                 review_report="PASS",
+                test_output="Ran 5 tests OK",
             )
 
-    user = User.objects.create_user(username="mr_owner", password="pw")
+    user = User.objects.get_or_create(username="mr_owner", defaults={"password": "pw"})[0]
     task = CodingTask.objects.create(
         user=user,
         title="支持自动发起 MR",
@@ -274,3 +282,20 @@ def test_orchestrator_pushes_and_creates_mr_to_selected_base_branch(tmp_path: Pa
     assert captured_mr["target_branch"] == "dev"
     assert captured_mr["issue_iid"] == 15
     assert captured_mr["reviewer_username"] == "mr_owner"
+    assert "# 需求" in captured_mr["task_markdown"]
+    assert "Ran 5 tests OK" in captured_mr["test_output"]
+    assert len(captured_notes) == 1
+    assert captured_notes[0][0] == 77 and captured_notes[0][1] == 15
+    assert "Ran 5 tests OK" in captured_notes[0][2]
+    assert "!88" in captured_notes[0][2]
+
+    mr_desc = GitLabMergeRequestService.build_mr_description(
+        issue_iid=15,
+        summary="更新 x = 2",
+        review_report="PASS",
+        changed_files=["app.py"],
+        task_markdown="# 需求 Spec",
+        test_output="Ran 5 tests OK",
+    )
+    assert "## 需求 Spec 摘要" in mr_desc
+    assert "## 沙箱测试验证输出" in mr_desc

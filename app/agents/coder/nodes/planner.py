@@ -25,9 +25,9 @@ _COMPLEXITY_DEFAULT_SCORE = {
 _DIFFICULTY_PROFILE = {
     1: ("simple", 8, 100, 0.25, 0.50),
     2: ("simple", 10, 120, 0.40, 0.45),
-    3: ("medium", 15, 140, 0.70, 0.45),
-    4: ("complex", 22, 160, 1.00, 0.45),
-    5: ("complex", 30, 200, 1.50, 0.40),
+    3: ("medium", 15, 160, 0.70, 0.45),
+    4: ("complex", 22, 220, 1.00, 0.45),
+    5: ("complex", 30, 260, 1.50, 0.40),
 }
 
 
@@ -91,6 +91,10 @@ def planner_node(
     needs_human = bool(parsed.get("needs_human", False))
     escalation_reason = str(parsed.get("escalation_reason") or "").strip()
     plan_summary = str(parsed.get("plan_summary") or "").strip()
+    raw_stage_plan = parsed.get("stage_plan") if isinstance(parsed.get("stage_plan"), list) else []
+    stage_plan = [str(s).strip() for s in raw_stage_plan if str(s).strip()][:6]
+    raw_checklist = parsed.get("verification_checklist") if isinstance(parsed.get("verification_checklist"), list) else []
+    verification_checklist = [str(c).strip() for c in raw_checklist if str(c).strip()][:8]
     raw_mode = str(parsed.get("execution_mode") or "single").strip().lower()
     raw_subtasks = parsed.get("subtasks") if isinstance(parsed.get("subtasks"), list) else []
     subtasks: list[dict[str, Any]] = []
@@ -127,6 +131,8 @@ def planner_node(
             "task_token_budget": task_token_budget,
             "round_token_limit": round_token_limit,
             "execution_mode": "single",
+            "stage_plan": stage_plan,
+            "verification_checklist": verification_checklist,
             "subtasks": [],
             "shared_contract": "",
             "status": CoderStatus.NEEDS_HUMAN.value,
@@ -152,6 +158,8 @@ def planner_node(
         "task_token_budget": task_token_budget,
         "round_token_limit": round_token_limit,
         "execution_mode": execution_mode,
+        "stage_plan": stage_plan,
+        "verification_checklist": verification_checklist,
         "subtasks": subtasks,
         "shared_contract": shared_contract,
         "logs": logs,

@@ -91,6 +91,46 @@ def find_hollow_tests_in_diff(diff_patch: str) -> list[str]:
     return hollow
 
 
+_SOURCE_CODE_EXTS = (".rs", ".py", ".go", ".ts", ".tsx", ".js", ".jsx", ".c", ".cc", ".cpp", ".h", ".hpp", ".java", ".kt", ".html", ".css")
+_DATA_ARTIFACT_EXTS = (".csv", ".tsv", ".json", ".txt", ".log")
+
+
+def _find_suspect_temp_files(changed_files: list[str], task_markdown: str) -> list[str]:
+    """识别未在 Task.md 中提及的疑似临时/日志/评测产物，供 Reviewer 对照需求核验"""
+    task_lower = (task_markdown or "").lower()
+    suspects: list[str] = []
+    for f in changed_files or []:
+        norm = str(f).replace("\\", "/").strip()
+        lower = norm.lower()
+        if lower in task_lower:
+            continue
+        is_tmp_or_eval = any(seg in lower for seg in ("/tmp/", "tmp/", "eval_out", "artifacts"))
+        basename = lower.rsplit("/", 1)[-1]
+        is_tmp_script = basename == "run_tests.sh" or basename.startswith(("run_test", "debug_", "verify_"))
+        if lower.endswith((".log", ".tmp")) or is_tmp_script or (is_tmp_or_eval and lower.endswith(_DATA_ARTIFACT_EXTS)):
+            suspects.append(norm)
+    return suspects
+
+
+def _prioritize_source_diff(diff_patch: str, limit: int = 16000) -> tuple[str, bool]:
+    """优先保留源码文件 diff，避免大体积数据文件把源码 diff 挤出 16KB 窗口"""
+    if len(diff_patch) <= limit:
+        return diff_patch, False
+    chunks = re.split(r"(?=^diff --git )", diff_patch, flags=re.MULTILINE)
+    src_chunks: list[str] = []
+    other_chunks: list[str] = []
+    for ch in chunks:
+        if not ch.strip():
+            continue
+        first_line = ch.splitlines()[0].lower().rstrip('"')
+        if any(first_line.endswith(ext) for ext in _SOURCE_CODE_EXTS):
+            src_chunks.append(ch)
+        else:
+            other_chunks.append(ch)
+    ordered = "".join(src_chunks + other_chunks)
+    return ordered[:limit], len(ordered) > limit
+
+
 def reviewer_node(
     state: CoderGraphState,
     llm: Any,
@@ -129,18 +169,35 @@ def reviewer_node(
             "token_usage": token_tracker.to_dict(),
         }
 
-    diff_limit = 16000
+    suspect_tmp = _find_suspect_temp_files(changed_files, state.get("task_markdown", ""))
+    suspect_block = (
+        f"\n- ⚠️ **疑似未要求的临时/日志产物（请对照 Task.md 核实，若非需求要求请打回清理）**：{', '.join(suspect_tmp[:12])}"
+        if suspect_tmp
+        else ""
+    )
+
+    diff_preview, was_truncated = _prioritize_source_diff(diff_patch, limit=16000)
     trunc_note = (
-        f"\n... [diff 已截断，原文共 {len(diff_patch)} 字符；请用 read_code 只读工具核查完整改动] ..."
-        if len(diff_patch) > diff_limit
+        f"\n... [diff 已截断，原文共 {len(diff_patch)} 字符；请务必调用 read_code / glob_files / grep_code 亲自查证完整源码与产物路径] ..."
+        if was_truncated
+        else ""
+    )
+    coder_evidence = (state.get("coder_summary") or "").strip()
+    evidence_block = f"\n\n### Coder 自测与实测命令记录\n{coder_evidence[-4000:]}" if coder_evidence else ""
+    chk_items = state.get("verification_checklist") or []
+    chk_block = (
+        "\n\n### 必须逐项核验的验证清单\n" + "\n".join(f"- {c}" for c in chk_items)
+        if chk_items
         else ""
     )
 
     prompt = (
         f"### 需求任务书 (Task.md)\n{state['task_markdown']}\n\n"
-        f"### 改动文件列表\n{', '.join(changed_files)}\n\n"
-        f"### git diff 补丁\n```diff\n{diff_patch[:diff_limit]}{trunc_note}\n```\n\n"
-        f"### 沙箱测试输出\n{(state.get('test_output') or '')[:3000]}"
+        f"### 改动文件列表（共 {len(changed_files)} 个）\n{', '.join(changed_files[:30])}{suspect_block}\n\n"
+        f"### git diff 补丁（已优先展示源码）\n```diff\n{diff_preview}{trunc_note}\n```"
+        f"{chk_block}\n\n"
+        f"### 沙箱独立门禁测试输出\n{(state.get('test_output') or '')[-6000:]}"
+        f"{evidence_block}"
     )
 
     messages: list[Any] = [
@@ -209,6 +266,18 @@ def reviewer_node(
 
     passed = bool(parsed.get("passed", False))
     report = str(parsed.get("report") or content).strip() or "ReviewerAgent 未能输出有效裁决报告"
+
+    # 若 Reviewer 返回了结构化 checklist 且任一项未通过，代码层强制判定 REJECT（防 LLM 软放行）
+    raw_checklist = parsed.get("checklist")
+    if isinstance(raw_checklist, list):
+        failed_items = [
+            str(item.get("item") or "未命名核验项").strip()
+            for item in raw_checklist
+            if isinstance(item, dict) and item.get("verified") is False
+        ]
+        if failed_items and passed:
+            passed = False
+            report = f"REJECT: 以下核验项未通过或缺少实测证据 ({', '.join(failed_items)})。\n{report}"
 
     msg = f"[ReviewerAgent] 走查结论: {'PASS' if passed else 'REJECT'} | {report[:120]}"
     logs.append(msg)

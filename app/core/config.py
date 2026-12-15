@@ -58,7 +58,7 @@ class Settings(BaseSettings):
     WORKTREE_BASE_DIR: str = ".worktrees"
     DEFAULT_BASE_BRANCH: str = "dev"
     MAX_CONCURRENT_TASKS: int = 3
-    TEST_TIMEOUT_SECONDS: int = 120
+    TEST_TIMEOUT_SECONDS: int = 1200
     ORPHAN_EVAL_TIMEOUT_SECONDS: int = 300
     WEB_CACHE_TTL_SECONDS: int = 60
     TASKS_POLL_LIMIT: int = 50

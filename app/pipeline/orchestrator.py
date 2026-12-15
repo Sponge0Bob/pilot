@@ -25,6 +25,7 @@ from app.agents.coder.snapshot import (
     save_snapshot,
 )
 from app.core.config import settings
+from app.gitlab.issues import GitLabIssueService
 from app.gitlab.merge_requests import GitLabMergeRequestService
 from app.web.models import CodingTask, TaskStatus
 from app.worktree.manager import WorktreeManager
@@ -378,6 +379,7 @@ class PipelineDispatcher:
                 "is_draft_mr": result.is_draft_mr,
                 "summary": result.summary,
                 "review_report": result.review_report,
+                "test_output": (getattr(result, "test_output", "") or "")[-3000:],
                 "escalation_reason": result.escalation_reason,
                 "loop_count": result.loop_count,
                 "target_branch": target_branch,
@@ -422,9 +424,12 @@ class PipelineDispatcher:
                                 issue_iid=task.gitlab_issue_iid,
                                 is_draft=bool(result.is_draft_mr),
                                 reviewer_username=getattr(task.user, "username", ""),
+                                labels=task.labels,
                                 summary=result.summary,
                                 review_report=result.review_report,
                                 changed_files=result.changed_files,
+                                task_markdown=task.task_markdown,
+                                test_output=getattr(result, "test_output", ""),
                             )
                             task.gitlab_mr_iid = mr_info.get("iid")
                             task.gitlab_mr_url = mr_info.get("web_url", "")
@@ -453,6 +458,27 @@ class PipelineDispatcher:
             # 非成功终态（失败/中止/需人工）保存非空 Worktree 补丁快照与跨轮记忆，供下次「重试编码」还原续跑
             if task.status != TaskStatus.SUCCESS:
                 save_snapshot(task_id, wt_path, compacted_memory=getattr(result, "compacted_memory", ""))
+
+            # 将编码与验证结果（白盒报告）自动回写到关联 GitLab Issue 评论区
+            token_val = (getattr(settings, "GITLAB_PRIVATE_TOKEN", "") or "").strip()
+            if task.gitlab_issue_iid and token_val and "placeholder" not in token_val:
+                note_body = GitLabIssueService.build_verification_note(
+                    passed=(task.status == TaskStatus.SUCCESS),
+                    branch_name=target_branch,
+                    base_branch=task.base_branch,
+                    commit_sha=str(task.coder_preview.get("commit_sha") or ""),
+                    mr_iid=task.gitlab_mr_iid,
+                    mr_url=task.gitlab_mr_url,
+                    changed_files=result.changed_files,
+                    summary=result.summary,
+                    test_output=getattr(result, "test_output", ""),
+                    review_report=result.review_report,
+                    error_message=task.error_message,
+                    total_tokens=int((task.token_usage or {}).get("total_tokens", 0)),
+                )
+                if GitLabIssueService.add_issue_note(task.project_id, task.gitlab_issue_iid, note_body):
+                    note_log = f"[Issue] 已将验证报告回写至 Issue #{task.gitlab_issue_iid} 评论区"
+                    task.execution_logs = f"{task.execution_logs.rstrip()}\n{note_log}" if task.execution_logs else note_log
 
             task.save(update_fields=[
                 "status",

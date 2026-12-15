@@ -9,7 +9,7 @@ PLANNER_SYSTEM_PROMPT = """你是研发任务复杂度与执行拓扑规划专�
    - 1 分（极简微调/单脚本）：单文件微调或新增独立脚本 → 单兵速战 (`execution_mode: "single"`)
    - 2 分（单点联动）：1-2 个文件的小范围联动修改 → 单兵有序修改 (`execution_mode: "single"`)
    - 3 分（常规多文件紧耦合）：跨 2-5 个文件上下游紧耦合开发（如改接口+改前端+补单测）→ 单兵有序推进 (`execution_mode: "single"`)
-   - 4 分（多模块复杂开发）：跨模块或包含 2 个以上相对独立子功能 → 若可拆分为互不冲突的独立子功能，可启用并行军团 (`execution_mode: "parallel"`)；若全耦合在同一核心文件，仍保持 `"single"`
+   - 4 分（高难算法/编译构建/多模块）：跨模块开发，或**涉及编译型语言/Docker 容器构建、核心算法实现与调参、外部大样本实测或金标准指标对账**（即使只改 2-5 个文件也应至少评 4 分）→ 若可拆分为互不冲突的独立子功能，可启用并行军团 (`execution_mode: "parallel"`)；若全耦合在同一核心模块，仍保持 `"single"`
    - 5 分（架构级多子系统）：多子系统并行建设或大规模改造 → 自主规划军团并行 (`execution_mode: "parallel"`)，拆出 2~4 个职责清晰的子任务，并给出统一的 `shared_contract`（接口契约）
 2. 主动权原则：
    在未真实阅读仓库代码前，**默认将 `needs_human` 设为 `false`**，把阅读代码确认细节的主动权交给具备代码检索工具的 Coder（仅当需求书明显缺失核心业务目标且完全无法着手时才设为 `true`）。
@@ -30,6 +30,8 @@ PLANNER_SYSTEM_PROMPT = """你是研发任务复杂度与执行拓扑规划专�
   ],
   "needs_human": false,
   "escalation_reason": "",
+  "stage_plan": ["1. 定位目标模块与既有单测", "2. 小步修改并先跑通局部单测", "3. 跑通全量构建/集成验证并清理临时产物"],
+  "verification_checklist": ["从 Task.md 第3/4章提取的必跑验证/构建/对账项清单"],
   "plan_summary": "一句话执行计划"
 }
 """
@@ -41,7 +43,7 @@ def build_coder_system_prompt() -> str:
 
 ## 你的自主决策权与工作流
 1. **自主探索（防重复与分段读取）**：你当前工作目录就是隔离 Worktree 根目录（`.`），**严禁在命令或路径中使用宿主机主仓绝对路径（如 `/home/...`）或执行 `cd /...`**，所有命令与文件读写（`ls` / `glob` / `grep` / `read_file`）一律使用**相对路径**直接执行；禁止用绝对路径和相对路径重复读取同一文件；大文件请按 `offset` / `limit` 分段阅读。
-2. **精准修改**：遵循最小侵入原则，使用 `edit_file` / `write_file` / `delete_file` 分文件小步精准修改代码，避免单轮巨型输出。
+2. **精准修改与分层验证（Fast-First）**：遵循最小侵入原则，使用 `edit_file` / `write_file` / `delete_file` 分文件小步精准修改代码；改完后**先跑局部单元测试（Fast-First），单测全绿后再跑耗时的全量构建/容器/集成对账**；**在调用 `declare_verification_commands` 前务必先清理自己创建的临时脚本（如 `run_tests.sh`）或临时评测输出目录**，避免脏文件进入提交。
 3. **自主验证与工具链探测**：使用 `execute` 运行测试或编译检查；若遇到环境/版本/路径问题，自主探测可用工具链（如 `which uv conda mamba poetry pyenv node nvm cargo rustup go`、`conda env list` 等）并尝试解决，亲眼核对 `exit_code == 0`。
 4. **声明验证命令并立即收口**：当你确认测试通过后，调用 `declare_verification_commands(commands=[...])` 登记你验证通过的测试命令；**调用完毕后必须立即停止一切工具调用并直接输出简短总结，严禁反复加 `tail`/`grep` 后缀重跑已通过的测试！**
 5. **人工升级出口**：仅当你真实阅读代码并探测环境后，确认存在无法消歧的业务缺失或不可恢复的外部阻塞时，调用 `escalate_to_human(reason=...)`。
@@ -59,6 +61,8 @@ def build_reviewer_system_prompt() -> str:
 1. 核对 `git diff` 是否完整满足需求任务书 (Task.md) 的全部验收标准。
 2. 检查是否破坏既有主链路、路由或接口契约（严禁绕过核心节点或把代码插坏在既有函数/测试中间）。
 3. 核验新增测试是否真实有效（严禁仅含 pass / docstring 的空壳测试，必须有真实断言）。
+4. **逐项核验实测证据与产物路径（防漏跑）**：逐条对照 Task.md 第三、四章提到的每一个关键样本、编译构建、评测脚本或指标对账要求，核查「沙箱测试输出」中是否真实出现其执行结果；若任务要求生成特定产物或输出路径，主动用 `glob_files` / `read_code` 验证路径真实存在；只要有任何一项未在测试输出中真实跑通，必须判为 `passed: false` 并明确指出缺失哪一项。
+5. **拦截未要求的临时脏文件**：核对 `改动文件列表`，若包含与 Task.md 无关的临时调试脚本或大批量临时评测数据产物，判为 `passed: false` 要求 Coder 清理后再提交。
 如有必要核对未改动文件的调用链或接口契约，请主动使用只读工具（`read_code` / `grep_code` / `glob_files`）查证后再做裁决，切勿盲猜。
 
 {skills_block}
@@ -66,6 +70,9 @@ def build_reviewer_system_prompt() -> str:
 请严格返回 JSON：
 {{
   "passed": true | false,
+  "checklist": [
+    {{"item": "Task.md 核心验证或验收项", "verified": true, "evidence": "在测试输出或只读工具中看到的具体证据"}}
+  ],
   "report": "详细的中文走查意见（指出通过项或具体缺陷文件与修复建议）"
 }}
 """

@@ -149,6 +149,8 @@ class RequirementArchitectAgent:
         latest_env_blockers: List[str] = []
         confirmed_repo_paths: set[str] = set()
         tool_call_counts: Dict[str, int] = {}
+        gate1_audit_items: List[str] = []
+        inferred_target_env: Optional[str] = None
         break_for_repeat = False
 
         while iteration < self.max_tool_iterations:
@@ -206,13 +208,14 @@ class RequirementArchitectAgent:
                         self._log_trace(trace, f"[ROUND {iteration}] 检测到重复调用相同工具与参数 ({tool_name})，提前结束探索并强制收敛裁决")
                         break_for_repeat = True
                         break
+                    effective_env = explicit_target_env or inferred_target_env
                     if (
                         tool_name == "check_runtime_environment"
-                        and explicit_target_env
+                        and effective_env
                         and isinstance(tool_args, dict)
                         and not tool_args.get("target_env")
                     ):
-                        tool_args["target_env"] = explicit_target_env
+                        tool_args["target_env"] = effective_env
                     args_str = json.dumps(tool_args, ensure_ascii=False)
                     self._log_trace(trace, f"  -> CALL {tool_name}({args_str})")
 
@@ -232,21 +235,38 @@ class RequirementArchitectAgent:
                     tool_elapsed = time.monotonic() - tool_t0
                     result_str = str(tool_result)
 
-                    # 记录已通过仓库工具核实的入库路径与最近一次宿主机环境校验硬阻断项
+                    # 记录已通过仓库工具核实的入库路径、路径/环境核验清单及最近一次宿主机环境校验硬阻断项
                     if tool_name == "list_repository_tree":
                         for repo_p in re.findall(r"""["']path["']:\s*["']([^"']+)["']""", result_str):
                             confirmed_repo_paths.add(repo_p.lstrip("./"))
                     elif tool_name == "get_file_contents" and isinstance(tool_args, dict):
+                        fp = str(tool_args.get("file_path") or "").strip().lstrip("./")
                         if not result_str.startswith(("获取文件内容失败", "工具执行异常", "Error")):
-                            fp = str(tool_args.get("file_path") or "").strip().lstrip("./")
                             if fp:
                                 confirmed_repo_paths.add(fp)
+                                gate1_audit_items.append(f"[REPO_FILE] `{fp}` -> [OK] 远端分支内已核实存在")
+                        elif fp:
+                            gate1_audit_items.append(f"[REPO_FILE] `{fp}` -> [MISSING] {result_str.splitlines()[0][:120]}")
+                    elif tool_name == "check_filesystem_path" and isinstance(tool_args, dict):
+                        ps = str(tool_args.get("path_str") or "").strip()
+                        first_line = result_str.splitlines()[0].strip() if result_str.strip() else ""
+                        gate1_audit_items.append(f"[HOST_PATH] `{ps}` -> {first_line[:160]}")
+                    elif tool_name == "list_host_environments":
+                        proj_d = str(tool_args.get("project_dir") or "").strip() if isinstance(tool_args, dict) else ""
+                        note = f" (project_dir=`{proj_d}`)" if proj_d else ""
+                        gate1_audit_items.append(f"[HOST_ENV_DISCOVERY]{note} -> 已扫描宿主机 Conda/工具链与本地环境")
                     elif tool_name == "check_runtime_environment":
                         latest_env_blockers = [
                             line.strip()
                             for line in result_str.splitlines()
                             if line.strip().startswith(("- [MISSING]", "- [ENV_MISMATCH]", "- [WORKTREE_RISK]"))
                         ]
+                        if isinstance(tool_args, dict) and tool_args.get("target_env") and not latest_env_blockers:
+                            inferred_target_env = str(tool_args["target_env"]).strip()
+                        for line in result_str.splitlines():
+                            stripped = line.strip()
+                            if stripped.startswith("- ["):
+                                gate1_audit_items.append(f"[RUNTIME_ENV] {stripped[2:]}")
 
                     if len(result_str) > 16000:
                         result_str = result_str[:16000] + f"\n... [工具返回超长已安全截断，原长 {len(result_str)} 字符，请改用 grep_repository 或分段读取]"
@@ -336,6 +356,18 @@ class RequirementArchitectAgent:
             decision.risk_analysis = (
                 f"{decision.risk_analysis}\n\n[环境硬门禁拦截] 以下环境或 Worktree 风险未解决：\n{blocker_text}"
             ).strip()
+
+        from app.agents.evaluator.schemas import apply_path_rewrites
+        _, applied_rewrites = apply_path_rewrites(raw_markdown, getattr(decision, "path_rewrites", None))
+        for rw in applied_rewrites:
+            gate1_audit_items.append(f"[PATH_REWRITE] `{rw['from']}` -> `{rw['to']}` ({rw['reason']})")
+
+        if gate1_audit_items:
+            dedup_audit = list(dict.fromkeys(gate1_audit_items))
+            self._log_trace(
+                trace,
+                "[GATE 1 AUDIT]\n" + "\n".join(f"  - {item}" for item in dedup_audit),
+            )
 
         self.last_token_usage = token_tracker.to_dict()
         self._log_trace(

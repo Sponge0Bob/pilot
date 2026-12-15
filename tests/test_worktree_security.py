@@ -63,6 +63,7 @@ def test_scrub_env_strips_secrets(monkeypatch):
     monkeypatch.setenv("LLM_API_KEY", "sk-super-secret-456")
     monkeypatch.setenv("DJANGO_SECRET_KEY", "django-secret-789")
     monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    monkeypatch.setenv("DOCKER_HOST", "unix:///run/user/1237/docker.sock")
 
     cleaned = scrub_env({"PYTHONPATH": "/app", "LLM_API_KEY": "sneaky"})
     assert "GITLAB_PRIVATE_TOKEN" not in cleaned
@@ -70,6 +71,7 @@ def test_scrub_env_strips_secrets(monkeypatch):
     assert "DJANGO_SECRET_KEY" not in cleaned
     assert cleaned["PATH"] == "/usr/bin:/bin"
     assert cleaned["PYTHONPATH"] == "/app"
+    assert cleaned["DOCKER_HOST"] == "unix:///run/user/1237/docker.sock"
 
 
 @pytest.mark.parametrize(

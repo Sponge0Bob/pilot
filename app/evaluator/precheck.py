@@ -95,9 +95,12 @@ class TaskPrecheckService:
             return True, True, True, None
 
         p = Path(cleaned_path_str)
-        # 如果是相对路径且提供了主仓基准目录，则拼接
-        if not p.is_absolute() and repo_base_dir:
-            p = (repo_base_dir / p).resolve()
+        # 如果是相对路径且提供了主仓基准目录，则拼接；若本地未克隆目标仓库导致相对路径不存在，交由 Stage 3 FastMCP 在远端 GitLab 核实
+        if not p.is_absolute():
+            candidate = (repo_base_dir / p).resolve() if repo_base_dir else p
+            if not candidate.exists():
+                return True, True, True, None
+            p = candidate
 
         if not p.exists():
             return False, False, False, f"测试数据路径不存在: {cleaned_path_str} (解析路径: {p})"

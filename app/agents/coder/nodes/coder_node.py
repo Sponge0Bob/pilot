@@ -73,6 +73,7 @@ class _CoderLoopWatchdog:
         self.consecutive_errors: int = 0
         self.total_errors: int = 0
         self.has_edited_this_round: bool = False
+        self.explore_steps_since_edit: int = 0
         self.exec_probe_warned: bool = False
         self._pending_exec_soft_warn: bool = False
 
@@ -106,6 +107,7 @@ class _CoderLoopWatchdog:
 
             if name in ("edit_file", "write_file", "delete_file"):
                 self.has_edited_this_round = True
+                self.explore_steps_since_edit = 0
                 self.declare_count_since_edit = 0
                 self.exec_counts_since_edit.clear()
                 self.tool_sig_since_edit.clear()
@@ -131,6 +133,12 @@ class _CoderLoopWatchdog:
                         if self.declare_count_since_edit == 0 and not self.exec_probe_warned:
                             self._pending_exec_soft_warn = True
                         return "检测到连续重复执行同一命令，已自动收口进入独立门禁复核"
+
+            if name in _EXPLORE_TOOLS and not self.has_edited_this_round:
+                self.explore_steps_since_edit += 1
+                if self.explore_steps_since_edit >= 12 and not self.exec_probe_warned:
+                    self._pending_exec_soft_warn = True
+                    return "已连续只读探索 12 步仍未修改代码，请立即收敛并开始编辑目标文件"
 
             if self.tool_sig_since_edit[sig] >= 3:
                 if name in ("execute", "read_file") and self.declare_count_since_edit == 0 and not self.exec_probe_warned:
@@ -282,6 +290,12 @@ def coder_node(
     ]
     if state.get("human_guidance"):
         instruction_parts.append(f"## 人工补充说明\n{state['human_guidance']}")
+    if state.get("stage_plan"):
+        plan_lines = "\n".join(f"- {s}" for s in (state.get("stage_plan") or []))
+        instruction_parts.append(f"## 分阶段执行路标\n{plan_lines}")
+    if state.get("verification_checklist"):
+        chk_lines = "\n".join(f"- {c}" for c in (state.get("verification_checklist") or []))
+        instruction_parts.append(f"## 必过验证清单（声明完成前必须逐项跑通）\n{chk_lines}")
     if state.get("compacted_memory"):
         instruction_parts.append(f"## 历史工作记忆摘要\n{state['compacted_memory']}")
     if state.get("test_output") and not state.get("test_passed", False):
@@ -469,6 +483,25 @@ def coder_node(
 
     wt_path = Path(state["worktree_path"])
     diff_patch, changed_files = _capture_worktree_diff(wt_path)
+    # 从本轮轨迹中提炼真实执行过的命令与输出摘要，透传给 Reviewer 核验
+    exec_traces: list[str] = []
+    call_cmd_by_id: dict[str, str] = {}
+    for m in out_messages:
+        m_type = getattr(m, "type", "")
+        if m_type == "ai":
+            for tc in (getattr(m, "tool_calls", None) or []):
+                if tc.get("name") == "execute":
+                    cmd = str((tc.get("args") or {}).get("command") or "").strip()
+                    if tc.get("id") and cmd:
+                        call_cmd_by_id[str(tc["id"])] = cmd
+        elif m_type == "tool" and getattr(m, "name", "") == "execute":
+            tc_id = str(getattr(m, "tool_call_id", "") or "")
+            cmd_str = call_cmd_by_id.get(tc_id, "")
+            out_tail = str(getattr(m, "content", "") or "").strip()[-800:]
+            if cmd_str or out_tail:
+                exec_traces.append(f"$ {cmd_str}\n{out_tail}".strip())
+    coder_summary = "\n\n".join(exec_traces[-6:])[-4000:]
+
     eval_metrics, read_files = _compute_eval_metrics(out_messages, declared_cmds)
 
     # 每轮未触发全量压缩但产生过有效工具交互时，也调用 LLM 提炼结构化工作记忆摘要，防止下一轮重头探索
@@ -528,6 +561,7 @@ def coder_node(
     return {
         "diff_patch": diff_patch,
         "changed_files": changed_files,
+        "coder_summary": coder_summary,
         "declared_test_commands": declared_cmds,
         "compacted_memory": compacted_memory,
         "eval_metrics": eval_metrics,

@@ -48,7 +48,7 @@ _SCRIPT_OR_SOURCE_EXTS = {
 
 _HOST_DISCOVERY_TOOLCHAINS = (
     "uv", "python3", "node", "npm", "pnpm", "bun", "tsc",
-    "cargo", "rustc", "cmake", "g++", "make", "go",
+    "cargo", "rustc", "cmake", "g++", "make", "go", "java", "docker",
 )
 
 _SAFE_BIN_RE = re.compile(r"^[A-Za-z0-9_.\-+]+$")
@@ -259,6 +259,64 @@ def _resolve_dir_bin_dirs(env_root: Path) -> Tuple[List[Path], Optional[str]]:
     return [], None
 
 
+def _list_docker_images() -> List[str]:
+    """枚举宿主机本地已预置的 Docker 镜像列表"""
+    docker_bin = _resolve_host_binary("docker")
+    if not docker_bin:
+        return []
+    try:
+        proc = subprocess.run(
+            [docker_bin, "images", "--format", "{{.Repository}}:{{.Tag}}"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout:
+            return []
+        images: List[str] = []
+        for line in proc.stdout.splitlines():
+            img = line.strip()
+            if img and "<none>" not in img and img not in images:
+                images.append(img)
+        return images[:20]
+    except Exception:
+        return []
+
+
+def _extract_docker_run_image(commands: List[str]) -> Optional[str]:
+    """从 docker run 命令行中提取目标镜像名"""
+    value_flags = {
+        "-v", "--volume", "-w", "--workdir", "-e", "--env", "--env-file",
+        "-p", "--publish", "-u", "--user", "--name", "--entrypoint",
+        "--network", "--net", "-m", "--memory", "--cpus", "--platform",
+        "--mount", "-l", "--label", "--add-host", "-h", "--hostname",
+    }
+    for cmd in commands:
+        for tokens in _parse_shell_segments(cmd):
+            idx = 0
+            while idx < len(tokens) and (
+                re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tokens[idx]) or tokens[idx] in _WRAPPER_COMMANDS
+            ):
+                idx += 1
+            if idx + 1 >= len(tokens):
+                continue
+            if Path(tokens[idx]).name.lower() != "docker" or tokens[idx + 1] != "run":
+                continue
+            sub_idx = idx + 2
+            while sub_idx < len(tokens):
+                tok = tokens[sub_idx]
+                if tok in value_flags and sub_idx + 1 < len(tokens):
+                    sub_idx += 2
+                elif any(tok.startswith(f"{vf}=") for vf in value_flags if vf.startswith("--")):
+                    sub_idx += 1
+                elif tok.startswith("-"):
+                    sub_idx += 1
+                else:
+                    return tok.strip("\"'")
+    return None
+
+
 @tool
 def list_host_environments(project_dir: Optional[str] = None) -> str:
     """
@@ -289,6 +347,12 @@ def list_host_environments(project_dir: Optional[str] = None) -> str:
     else:
         lines.append("2. 宿主机全局工具链: (未检测到常见工具链)")
 
+    docker_images = _list_docker_images()
+    if docker_images:
+        lines.append("3. 宿主机本地 Docker 镜像:")
+        for img in docker_images:
+            lines.append(f"  - docker:{img}")
+
     if project_dir and str(project_dir).strip():
         expanded = os.path.expanduser(str(project_dir).strip())
         p = Path(expanded)
@@ -297,12 +361,12 @@ def list_host_environments(project_dir: Optional[str] = None) -> str:
             if bin_dirs:
                 ver = _probe_tool_version(py_bin) if py_bin else ""
                 ver_note = f" ({ver})" if ver else ""
-                lines.append(f"3. 指定目录 `{project_dir}` 探测结果:")
+                lines.append(f"4. 指定目录 `{project_dir}` 探测结果:")
                 lines.append(f"  - path:{bin_dirs[0].parent if bin_dirs[0].name == 'bin' else bin_dirs[0]} (python={py_bin or '无'}{ver_note})")
             else:
-                lines.append(f"3. 指定目录 `{project_dir}` 探测结果: 未发现 bin/、.venv/bin/ 或 venv/bin/ 可执行环境")
+                lines.append(f"4. 指定目录 `{project_dir}` 探测结果: 未发现 bin/、.venv/bin/ 或 venv/bin/ 可执行环境")
         else:
-            lines.append(f"3. 指定目录 `{project_dir}` 探测结果: 目录不存在")
+            lines.append(f"4. 指定目录 `{project_dir}` 探测结果: 目录不存在")
 
     return "\n".join(lines)
 
@@ -553,6 +617,29 @@ def _check_single_tool(
             "HOST_FALLBACK",
             f"[HOST_FALLBACK] 指定环境 `{target_val}` 目录内不含 `{cleaned}`，但在宿主机系统路径检测到 `{host_fallback}`{ver_note}（请架构师结合仓库语言判断是否属于选错环境，例如纯 TS/Rust 工程却选了不相关的 Python 环境）。"
         )
+
+    if target_mode == "docker" and target_val:
+        if cleaned == "docker":
+            resolved_docker = _resolve_host_binary("docker")
+            if resolved_docker:
+                return "OK", f"[OK] 工具 `docker` 已就绪 -> {resolved_docker}"
+            return "MISSING", "[MISSING] 宿主机未安装或 PATH 中找不到 `docker`"
+        docker_bin = _resolve_host_binary("docker")
+        if not docker_bin:
+            return "MISSING", f"[MISSING] 宿主机未安装 `docker`，无法进入镜像 `{target_val}` 核验 `{cleaned}`"
+        try:
+            proc = subprocess.run(
+                [docker_bin, "run", "--rm", "--entrypoint", "", target_val, "sh", "-c", f"command -v {shlex.quote(cleaned)}"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                return "OK", f"[OK] Docker 镜像 `{target_val}` 内工具 `{cleaned}` 已就绪 -> {proc.stdout.strip().splitlines()[0]}"
+            return "ENV_MISMATCH", f"[ENV_MISMATCH] Docker 镜像 `{target_val}` 内未找到工具 `{cleaned}`，请更换镜像或安装后重提。"
+        except Exception as e:
+            return "ENV_MISMATCH", f"[ENV_MISMATCH] 在 Docker 镜像 `{target_val}` 探测 `{cleaned}` 异常: {e}"
 
     if target_mode == "tool" and target_val == "uv" and cleaned.lower() in _PYTHON_ENV_SCOPED_TOOLS:
         return "OK", f"[OK] 目标环境 `tool:uv` 已就绪，可通过 `uv run {cleaned}` 执行"
@@ -815,6 +902,17 @@ def check_runtime_environment(
             if target_meta.get("mode") != "auto":
                 counts["OK"] += 1
                 findings.append(f"[OK] 用户显式指定环境 `{format_runtime_env_label(target_meta)}` 真实存在")
+    else:
+        inferred_docker_img = _extract_docker_run_image(cmd_list)
+        if inferred_docker_img:
+            ok_d, err_d, d_meta = verify_explicit_runtime_env(f"docker:{inferred_docker_img}")
+            if not ok_d:
+                counts["MISSING"] += 1
+                findings.append(f"[MISSING] {err_d}")
+            else:
+                target_meta = d_meta
+                counts["OK"] += 1
+                findings.append(f"[OK] 从命令识别到 Docker 镜像 `{inferred_docker_img}` 真实存在")
 
     seen_targets = set()
     dedup_targets: List[Tuple[str, bool, bool]] = []
@@ -867,7 +965,46 @@ def check_runtime_environment(
                 findings.append(f"[MISSING] {err_c}")
 
     if mod_list:
-        if target_meta.get("mode") == "tool" and target_meta.get("value") == "uv" and not target_meta.get("python_bin"):
+        if target_meta.get("mode") == "docker" and target_meta.get("value"):
+            docker_bin = _resolve_host_binary("docker")
+            image_name = target_meta["value"]
+            if not docker_bin:
+                counts["MISSING"] += 1
+                findings.append(f"[MISSING] 宿主机未安装 `docker`，无法探测镜像 `{image_name}` 内模块 {mod_list}")
+            else:
+                valid_mods = [m for m in mod_list if _SAFE_MOD_RE.match(m)]
+                probe_code = (
+                    "import importlib.util, json, sys; "
+                    "mods = json.loads(sys.argv[1]); "
+                    "print(json.dumps({m: bool(importlib.util.find_spec(m)) for m in mods}))"
+                )
+                try:
+                    proc = subprocess.run(
+                        [
+                            docker_bin, "run", "--rm", "--entrypoint", "", image_name,
+                            "python3", "-c", probe_code, json.dumps(valid_mods),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                        check=False,
+                    )
+                    if proc.returncode != 0 or not proc.stdout.strip():
+                        counts["ENV_MISMATCH"] += 1
+                        findings.append(f"[ENV_MISMATCH] Docker 镜像 `{image_name}` 内执行 Python 模块探查失败，无法确认 {valid_mods}")
+                    else:
+                        status_map = json.loads(proc.stdout.strip().splitlines()[-1])
+                        for mod in valid_mods:
+                            if status_map.get(mod):
+                                counts["OK"] += 1
+                                findings.append(f"[OK] Docker 镜像 `{image_name}` 内 Python 模块 `{mod}` 已安装")
+                            else:
+                                counts["ENV_MISMATCH"] += 1
+                                findings.append(f"[ENV_MISMATCH] Docker 镜像 `{image_name}` 缺少所需 Python 模块 `{mod}`")
+                except Exception as e:
+                    counts["ENV_MISMATCH"] += 1
+                    findings.append(f"[ENV_MISMATCH] 在 Docker 镜像 `{image_name}` 核验模块 {valid_mods} 异常: {e}")
+        elif target_meta.get("mode") == "tool" and target_meta.get("value") == "uv" and not target_meta.get("python_bin"):
             counts["OK"] += 1
             findings.append(
                 f"[OK] 目标环境 `tool:uv` 已就绪，Python 模块 {mod_list} 将在 Worktree 内由 `uv run` 按 `pyproject.toml` 解析"

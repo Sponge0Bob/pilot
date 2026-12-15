@@ -22,6 +22,8 @@ class CoderGraphState(TypedDict, total=False):
     max_loops: int             # 8 | 10 | 15 | 22 | 30
     recursion_limit: int       # 100 | 120 | 140 | 160 | 200
     execution_mode: str        # "single" | "parallel"
+    stage_plan: list[str]
+    verification_checklist: list[str]
     subtasks: list[dict[str, Any]]
     shared_contract: str
     worker_results: list[dict[str, Any]]
@@ -33,6 +35,7 @@ class CoderGraphState(TypedDict, total=False):
     # 编码产物与停滞检测
     diff_patch: str
     changed_files: list[str]
+    coder_summary: str
     last_diff_hash: str
     last_error_sig: str
     stagnant_rounds: int

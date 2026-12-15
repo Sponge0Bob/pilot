@@ -340,3 +340,71 @@ def test_pipeline_rejected_early_exit_includes_token_usage():
     }
 
 
+def test_pipeline_auto_rewrites_out_of_worktree_output_paths_and_protects_real_paths(tmp_path):
+    """验证 AI 返回 path_rewrites 时，越界输出路径自动收敛为 ./ 相对路径，但真实运行环境与测试输入路径受保护不被误改"""
+    from app.agents.evaluator.schemas import ArchitectDecision
+
+    input_file = tmp_path / "sample.fastq"
+    input_file.write_text("@read1\nACGT\n+\nIIII\n", encoding="utf-8")
+
+    pipe = TaskAdmissionPipeline(use_architect_agent=True)
+    md = f"""## 一、需求背景与目标
+- 【业务背景】：导出报表到 /data/out/report.csv 与 /public/dist/
+
+## 二、技术方案与思路
+- 【核心思路】：生成文件写入 /data/out/report.csv 并同步静态资源至 /public/dist/
+
+## 三、测试运行与验证路径
+- 【运行环境】：/home/abpilot/ab-pilot/.venv
+- 【测试输入/数据路径】：{input_file}
+- 【执行运行命令】：uv run pytest tests/ -v
+- 【预期输出结果】：./output/report.csv 生成成功
+
+## 四、验收标准
+- [ ] 输出目录收敛至工作区
+"""
+    mock_project = MagicMock()
+    mock_project.path_with_namespace = "demo/sample-app"
+    mock_project.branches.get.return_value = MagicMock()
+    mock_decision = ArchitectDecision(
+        risk_level=1,
+        risk_level_name="LEVEL_1_LOW",
+        risk_analysis="低风险，已将越界输出路径收敛",
+        can_proceed_to_issue=True,
+        feedback_to_user="审查通过",
+        architect_notes="已将 /data/out 与 /public/dist 收敛为工作区相对路径",
+        impacted_files=["app/web/views.py"],
+        suggested_labels=["feat"],
+        path_rewrites=[
+            {"from": "/data/out", "to": "./output", "reason": "工作区外输出路径收敛"},
+            {"from": "/public/dist", "to": "./public_dist", "reason": "工作区外静态产物路径收敛"},
+            # 模拟大模型误把真实环境或只读输入路径塞入 path_rewrites，必须被确定性守卫拒绝改写
+            {"from": "/home/abpilot/ab-pilot/.venv", "to": "./venv_hack", "reason": "误改环境"},
+            {"from": str(input_file), "to": "./sample.fastq", "reason": "误改输入"},
+        ],
+    )
+
+    with patch("app.gitlab.client.GitLabClient.get_project", return_value=mock_project), \
+         patch.object(pipe.architect_agent, "analyze_and_architect", return_value=mock_decision):
+        res = pipe.process_task_submission(
+            project_id=27,
+            base_branch="dev",
+            title="feat: auto rewrite output paths",
+            raw_markdown=md,
+            repo_dir=Path("."),
+            auto_create_issue=False,
+        )
+
+    desc = res["issue_preview"]["description"]
+    assert res["status"] == "AWAITING_CONFIRM"
+    assert "工作区路径自动收敛" in desc
+    assert "./output/report.csv" in desc
+    assert "./public_dist/" in desc
+    # 越界输出路径在正文已改写；真实环境与测试输入受保护保持原样
+    assert "/home/abpilot/ab-pilot/.venv" in desc
+    assert str(input_file) in desc
+    assert "./venv_hack" not in desc
+    assert "./sample.fastq" not in desc
+
+
+

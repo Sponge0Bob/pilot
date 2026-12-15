@@ -95,6 +95,67 @@ class GitLabIssueService:
             return False
 
     @classmethod
+    def add_issue_note(cls, project_id: int, issue_iid: int, body: str) -> bool:
+        """在 GitLab Issue 下发表验证报告评论（异常仅告警，不阻断主流水线）"""
+        clean_body = (body or "").strip()
+        if not clean_body:
+            return False
+        try:
+            project = GitLabClient.get_project(project_id)
+            issue = project.issues.get(issue_iid)
+            issue.notes.create({"body": clean_body})
+            return True
+        except Exception as exc:
+            logger.warning(f"回写 GitLab Issue #{issue_iid} 评论 (project={project_id}) 失败: {exc}")
+            return False
+
+    @staticmethod
+    def build_verification_note(
+        *,
+        passed: bool,
+        branch_name: str = "",
+        base_branch: str = "",
+        commit_sha: str = "",
+        mr_iid: int | None = None,
+        mr_url: str = "",
+        changed_files: list[str] | None = None,
+        summary: str = "",
+        test_output: str = "",
+        review_report: str = "",
+        error_message: str = "",
+        total_tokens: int = 0,
+    ) -> str:
+        """组装发往 GitLab Issue 评论区的结构化编码与验证报告"""
+        badge = "✅ 验证通过并已推送分支" if passed else "❌ 编码/验证未通过"
+        lines = [f"### 🤖 ab-pilot 自动编码与验证报告（{badge}）", ""]
+        if branch_name:
+            branch_line = f"- **工作分支**：`{branch_name}`"
+            if base_branch:
+                branch_line += f" ➔ `{base_branch}`"
+            if commit_sha:
+                branch_line += f"（Commit `{commit_sha[:8]}`）"
+            lines.append(branch_line)
+        if mr_iid:
+            mr_link = f"[!{mr_iid}]({mr_url})" if mr_url else f"!{mr_iid}"
+            lines.append(f"- **Merge Request**：{mr_link}")
+        if total_tokens:
+            lines.append(f"- **Token 消耗**：`{total_tokens:,}`")
+        if error_message and not passed:
+            lines.append(f"- **失败原因**：{error_message}")
+
+        files_md = ", ".join(f"`{f}`" for f in (changed_files or [])) or "（无改动）"
+        lines.append(f"- **改动文件**：{files_md}")
+
+        clean_summary = (summary or "").strip()
+        if clean_summary and not clean_summary.startswith("已完成编码并验证通过"):
+            lines.extend(["", "#### 变更摘要", clean_summary[:1200]])
+        if test_output:
+            lines.extend(["", "#### 沙箱测试输出", f"~~~~text\n{test_output.strip()[-1800:]}\n~~~~"])
+        if review_report:
+            lines.extend(["", "#### 独立 Code Review 结论", review_report.strip()[:1000]])
+        return "\n".join(lines)
+
+    @classmethod
     def is_branch_merged(cls, project_id: int, branch_name: str, target_branch: str = "") -> bool:
         """检查远端分支是否已合入目标分支或存在已合并的 MR"""
         clean_branch = (branch_name or "").strip()
@@ -264,13 +325,24 @@ class GitLabIssueService:
         """
         组装 Issue 正文：100% 完整原封不动保留用户原始 Markdown 排版，文末按需追加架构师走查建议
         """
+        from app.agents.evaluator.schemas import apply_path_rewrites
         from app.core.runtime_env import format_runtime_env_label, normalize_runtime_env
+
+        raw_markdown, applied_rewrites = apply_path_rewrites(
+            raw_markdown,
+            getattr(decision, "path_rewrites", None) if decision else None,
+        )
 
         norm_env = normalize_runtime_env(runtime_env)
         env_part = f" | **运行环境**：{format_runtime_env_label(norm_env)}" if norm_env.get("mode") != "auto" else ""
+        rewrite_notice = ""
+        if applied_rewrites:
+            pairs = "、".join(f"`{r['from']}` → `{r['to']}`" for r in applied_rewrites)
+            rewrite_notice = f"> 🔄 **工作区路径自动收敛**：已将越界输出/临时路径自动改写为隔离工作区相对路径（{pairs}），请在确认立项前核对。\n\n"
         header = (
             f"> **基准分支**：`{base_branch}`"
-            f"{env_part} | **前置审查**：已通过 (Level {decision.risk_level if decision else 0})\n\n---\n\n"
+            f"{env_part} | **前置审查**：已通过 (Level {decision.risk_level if decision else 0})\n\n"
+            f"{rewrite_notice}---\n\n"
         )
         lines = raw_markdown.strip().splitlines()
         if lines and re.match(r"^#\s+[^#]", lines[0]):

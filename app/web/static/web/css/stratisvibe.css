@@ -1511,6 +1511,10 @@ button {
 
 .task-dropdown-item {
   width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
   text-align: left;
   border: none;
   background: transparent;
@@ -1523,6 +1527,23 @@ button {
   cursor: pointer;
   transition: background-color 0.15s ease, color 0.15s ease;
   white-space: nowrap;
+}
+
+.task-dropdown-check {
+  opacity: 0;
+  color: var(--accent-color);
+  font-weight: 800;
+  font-size: 12px;
+}
+
+.task-dropdown-item.is-selected .task-dropdown-check {
+  opacity: 1;
+}
+
+.task-dropdown-footer {
+  margin-top: 4px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-color);
 }
 
 .task-dropdown-item:hover {

@@ -30,7 +30,11 @@ def _finalize_node(state: CoderGraphState) -> dict:
 
     changed = state.get("changed_files") or []
     draft_tag = "（Draft 静态走查）" if state.get("is_draft_mr") else ""
-    summary = f"已完成编码并验证通过{draft_tag}，共修改 {len(changed)} 个文件：{', '.join(changed)}"
+    if len(changed) > 6:
+        files_preview = f"{', '.join(changed[:6])} 等共 {len(changed)} 个文件"
+    else:
+        files_preview = ", ".join(changed)
+    summary = f"已完成编码并验证通过{draft_tag}，共修改 {len(changed)} 个文件：{files_preview}"
     return {
         "status": CoderStatus.SUCCESS.value,
         "summary": summary,

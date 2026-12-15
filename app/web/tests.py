@@ -906,6 +906,21 @@ class WebTaskFilterTests(TestCase):
         self.assertEqual(resp.context['selected_project_id'], '99')
         self.assertEqual(resp.context['selected_status'], 'RUNNING')
 
+    def test_tasks_view_and_poll_support_multi_project_ids(self):
+        """支持逗号分隔的多仓库筛选及回显"""
+        t1 = self._create_task("任务A", 27, "demo/alpha", TaskStatus.RUNNING)
+        t2 = self._create_task("任务B", 99, "demo/beta", TaskStatus.FAILED)
+        self._create_task("任务C", 105, "demo/gamma", TaskStatus.SUCCESS)
+
+        view_resp = self.client.get(reverse('tasks'), {'project_id': '27,99'})
+        self.assertEqual(view_resp.status_code, 200)
+        self.assertEqual({t.id for t in view_resp.context['tasks']}, {t1.id, t2.id})
+        self.assertEqual(view_resp.context['selected_project_label'], '已选 2 个仓库')
+
+        poll_resp = self.client.get(reverse('api_poll_tasks'), {'project_id': '27,99'})
+        self.assertEqual(poll_resp.status_code, 200)
+        self.assertEqual({item['id'] for item in poll_resp.json()['tasks']}, {str(t1.id), str(t2.id)})
+
 
 
 

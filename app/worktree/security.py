@@ -58,6 +58,7 @@ _SAFE_ENV_KEYS = {
     "NPM_CONFIG_CACHE",
     "JAVA_HOME",
     "MAVEN_HOME",
+    "DOCKER_HOST",
     "PYTHONDONTWRITEBYTECODE",
 }
 
@@ -314,6 +315,12 @@ def run_sandboxed_command(
 
     stdout_redacted = redact_secrets(raw_stdout or "")
     stderr_redacted = redact_secrets(raw_stderr or "")
+    if timed_out:
+        timeout_hint = (
+            f"[TIMEOUT] 命令执行超过 {effective_timeout}s 已自动中止，"
+            "请结合已输出日志排查是否出现死锁、等待交互输入或资源耗尽。"
+        )
+        stderr_redacted = f"{timeout_hint}\n{stderr_redacted}".strip()
     stdout_final, out_trunc = _truncate_output(stdout_redacted)
     stderr_final, err_trunc = _truncate_output(stderr_redacted)
 

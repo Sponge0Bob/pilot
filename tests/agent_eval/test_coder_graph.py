@@ -217,7 +217,7 @@ def test_planner_difficulty_score_1_and_5_profiles():
     out5 = planner_node({"task_markdown": "migrate arch"}, llm=llm_5, token_tracker=TokenTracker())
     assert out5["difficulty_score"] == 5
     assert out5["max_loops"] == 30
-    assert out5["recursion_limit"] == 200
+    assert out5["recursion_limit"] == 260
 
 
 def test_test_runner_does_not_false_positive_on_404_or_version_error(tmp_path: Path):
@@ -868,3 +868,114 @@ def test_coder_graph_selects_thinking_llm_for_difficulty_3_plus(tmp_path: Path):
 
     m3, _, t3 = _run_with_score(3)
     assert m3 is t3
+
+
+def test_test_runner_blocks_cross_language_python_only_on_rust_changes_and_extracts_docker(tmp_path: Path):
+    """验证修改 Rust 源码但仅跑 Python 检查时拒绝放行，且支持识别嵌套 Cargo.toml 与 docker run 命令"""
+    from app.agents.coder.nodes.test_runner import extract_test_commands, test_runner_node
+
+    wt = tmp_path / "rust_ws"
+    (wt / "crates" / "tool").mkdir(parents=True)
+    (wt / "crates" / "tool" / "Cargo.toml").write_text("[package]\nname='tool'\nversion='0.1.0'\n", encoding="utf-8")
+    (wt / "helper.py").write_text("x = 1\n", encoding="utf-8")
+
+    # 1. 提取行内 docker run 命令
+    cmds_docker = extract_test_commands(
+        "## 三、测试运行与验证路径\n- 【执行运行命令】：`docker run --rm rust-builder:centos7 cargo test`\n",
+        wt,
+    )
+    assert any(c.startswith("docker run ") for c in cmds_docker)
+
+    # 2. 无命令声明时，能识别嵌套 crates/*/Cargo.toml
+    cmds_nested = extract_test_commands("## 三、测试\n无命令\n", wt)
+    assert cmds_nested == ["cargo test --manifest-path crates/tool/Cargo.toml"]
+
+    # 3. 改了 .rs 文件却只命中 Python 检查命令时，严禁通过
+    wt_mixed = tmp_path / "mixed_ws"
+    wt_mixed.mkdir()
+    (wt_mixed / "helper.py").write_text("x = 1\n", encoding="utf-8")
+    out = test_runner_node({
+        "worktree_path": str(wt_mixed),
+        "task_markdown": "# T",
+        "changed_files": ["src/lib.rs"],
+        "declared_test_commands": ["python3 -m compileall -q ."],
+    })
+    assert out["test_passed"] is False
+    assert "拒绝跨语言误判放行" in out["test_output"]
+
+
+def test_reviewer_prompt_requires_evidence_path_and_dirty_file_check():
+    """验证 Reviewer 提示词要求逐项核验实测证据/产物路径并拦截未要求的临时脏文件"""
+    from app.agents.coder.prompts import build_reviewer_system_prompt
+
+    prompt = build_reviewer_system_prompt()
+    assert "glob_files" in prompt
+    assert "passed: false" in prompt
+    assert "临时" in prompt
+
+
+def test_reviewer_highlights_suspect_temp_files_and_sees_coder_evidence():
+    """验证 Reviewer 提示词标出疑似临时/日志产物，并收到 Coder 透传的真实命令输出与源码优先 Diff"""
+    from app.agents.coder.context.token_manager import TokenTracker
+    from app.agents.coder.nodes.reviewer import reviewer_node
+
+    seen_prompt: list[str] = []
+
+    class _InspectLLM:
+        def invoke(self, msgs, **kwargs):
+            seen_prompt.append(str(msgs[1].content))
+            return AIMessage(content='{"passed": true, "report": "PASS"}')
+
+    big_data_diff = "diff --git a/data.csv b/data.csv\n" + ("+1,2,3\n" * 4000)
+    rs_diff = "diff --git a/src/lib.rs b/src/lib.rs\n+pub fn umi_fix() {}\n"
+    out_ok = reviewer_node(
+        state={
+            "task_markdown": "# 需求",
+            "diff_patch": big_data_diff + rs_diff,
+            "changed_files": ["data.csv", "src/lib.rs", "debug.log", "tmp/eval_out/f_0.csv"],
+            "test_output": "head\n...\nCell Ranger 偏差 3.2% <= 10%",
+            "coder_summary": "$ cargo test --locked\ntest result: ok. 6 passed",
+        },
+        llm=_InspectLLM(),
+        token_tracker=TokenTracker(),
+    )
+    assert out_ok["review_passed"] is True
+    assert "疑似未要求的临时/日志产物" in seen_prompt[0]
+    assert "debug.log" in seen_prompt[0]
+    assert "pub fn umi_fix()" in seen_prompt[0]
+    assert "test result: ok. 6 passed" in seen_prompt[0]
+
+
+def test_reviewer_checklist_false_overrides_passed_and_test_runner_strips_true_masking():
+    """验证 Reviewer 结构化 checklist 任一项未通过时代码层强制 REJECT，且 TestRunner 过滤 || true 伪命令"""
+    from app.agents.coder.context.token_manager import TokenTracker
+    from app.agents.coder.nodes.reviewer import reviewer_node
+    from app.agents.coder.nodes.test_runner import _sanitize_declared_commands
+
+    assert _sanitize_declared_commands(["pytest -q || true", "cargo test; true", "cargo test --locked"]) == [
+        "cargo test --locked"
+    ]
+
+    class _SoftPassLLM:
+        def invoke(self, msgs, **kwargs):
+            return AIMessage(content=json.dumps({
+                "passed": True,
+                "checklist": [
+                    {"item": "单元测试", "verified": True, "evidence": "ok"},
+                    {"item": "金标准对账", "verified": False, "evidence": "未在输出中出现"},
+                ],
+                "report": "勉强通过",
+            }, ensure_ascii=False))
+
+    out = reviewer_node(
+        state={
+            "task_markdown": "# 需求",
+            "diff_patch": "--- a/x.py\n+++ b/x.py\n@@ -1 +1 @@\n-a=1\n+a=2\n",
+            "changed_files": ["x.py"],
+            "test_output": "ok",
+        },
+        llm=_SoftPassLLM(),
+        token_tracker=TokenTracker(),
+    )
+    assert out["review_passed"] is False
+    assert "金标准对账" in out["review_report"]

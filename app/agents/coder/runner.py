@@ -126,6 +126,7 @@ class DeepAgentsLangGraphRunner(CoderRunner):
                 is_draft_mr=bool(final_state.get("is_draft_mr", False)),
                 summary=final_state.get("summary", ""),
                 review_report=final_state.get("review_report", ""),
+                test_output=final_state.get("test_output", ""),
                 escalation_reason=final_state.get("escalation_reason", ""),
                 compacted_memory=final_state.get("compacted_memory", ""),
                 loop_count=int(final_state.get("loop_count", 0)),

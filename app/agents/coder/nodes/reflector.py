@@ -90,11 +90,17 @@ def reflector_node(
         stagnant_rounds = 0
 
     history = list(state.get("attempt_history") or [])
+    raw_test_out = state.get("test_output") or ""
+    test_head_tail = (
+        f"{raw_test_out[:600]}\n...\n{raw_test_out[-1800:]}"
+        if len(raw_test_out) > 2500
+        else raw_test_out
+    )
     history.append({
         "round": loop_count,
         "changed_files": list(state.get("changed_files") or []),
         "test_passed": bool(state.get("test_passed", False)),
-        "test_excerpt": (state.get("test_output") or "")[-500:],
+        "test_excerpt": test_head_tail[:800],
         "review_excerpt": (state.get("review_report") or "")[:300],
     })
     history_text = "\n".join(
@@ -112,7 +118,7 @@ def reflector_node(
         f"### 当前轮次: {loop_count}/{max_loops}\n"
         f"### 历史轮次对比轨迹（用于评估收敛或偏差扩大）\n{history_text}\n\n"
         f"### 最新测试状态: passed={state.get('test_passed')}\n"
-        f"### 测试输出\n{(state.get('test_output') or '')[-2500:]}\n\n"
+        f"### 测试输出\n{test_head_tail}\n\n"
         f"### Review 意见\n{state.get('review_report') or '无'}\n\n"
         f"### 当前 git diff\n{(state.get('diff_patch') or '')[:3000]}\n\n"
         f"{advisory_note}"
