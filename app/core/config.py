@@ -30,6 +30,7 @@ class Settings(BaseSettings):
     LLM_TIMEOUT: int = 600
     LLM_STREAMING: bool = True
     LLM_FREQUENCY_PENALTY: Optional[float] = None
+    LLM_REASONING_EFFORT: Optional[str] = None
     LLM_MAX_RETRIES: int = 1
     LLM_ENABLE_THINKING: Optional[bool] = None
     LLM_EXTRA_BODY: dict[str, Any] = Field(default_factory=dict)
@@ -38,7 +39,12 @@ class Settings(BaseSettings):
     LLM_THINKING_EXTRA_BODY: dict[str, Any] = Field(default_factory=dict)
     LLM_CONTEXT_WINDOW: int = 128000
     MAX_TASK_TOKENS: int = 10_000_000
-    CODER_ENGINE: str = "langgraph"
+    ANTHROPIC_BASE_URL: str = ""
+    ANTHROPIC_API_KEY: str = ""
+    ANTHROPIC_MODEL: str = ""
+    CLAUDE_CODE_MAX_TURNS: int = 100
+    CLAUDE_CODE_EVALUATOR_MAX_TURNS: int = 30
+    CLAUDE_CODE_TIMEOUT_SECONDS: int = 0  # 0 表示不设总超时，仅受 max_turns 与人工取消约束
 
     @field_validator("LLM_MAX_TOKENS", "LLM_CONTEXT_WINDOW", "MAX_TASK_TOKENS", mode="before")
     @classmethod

@@ -30,6 +30,71 @@ _DIFFICULTY_PROFILE = {
     5: ("complex", 30, 260, 1.50, 0.40),
 }
 
+_DIFFICULTY_MAX_DURATION = {
+    1: 3600,
+    2: 3600,
+    3: 5400,
+    4: 7200,
+    5: 9000,
+}
+
+
+_DEFAULT_SIMPLE_STAGE_PLAN = [
+    "阶段 1：只读定位目标模块与既有单测",
+    "阶段 2：小步精准修改代码并跑通局部单元测试",
+    "阶段 3：核对全量验证并清理临时产物",
+]
+
+_DEFAULT_THREE_STAGE_PLAN = [
+    "阶段 1：只读调用链核查 + 真实输入样例抽查（格式/列/空文件边界）+ 必要时在 /tmp/ 用轻量原型快速验证逻辑与指标",
+    "阶段 2：正式工程代码实现与局部单元测试",
+    "阶段 3：全量构建与外部基准/多样本对账验证并清理临时产物",
+]
+
+
+def _normalize_string_list(raw: Any, limit: int) -> list[str]:
+    """将 Planner 输出的列表或换行文本规范化为去重后的非空字符串列表。"""
+    items: list[str] = []
+    if isinstance(raw, list):
+        candidates = raw
+    elif isinstance(raw, str):
+        candidates = [re.sub(r"^\s*[-*•]\s*", "", line) for line in raw.splitlines()]
+    else:
+        candidates = []
+
+    seen: set[str] = set()
+    for item in candidates:
+        if isinstance(item, dict):
+            parts = [
+                str(item.get(k) or "").strip()
+                for k in ("stage", "title", "step", "name", "goal", "description", "detail", "item")
+                if str(item.get(k) or "").strip()
+            ]
+            text = "：".join(dict.fromkeys(parts)) if parts else ""
+        else:
+            text = str(item).strip()
+        if text and text not in seen:
+            seen.add(text)
+            items.append(text)
+            if len(items) >= limit:
+                break
+    return items
+
+
+def _has_disjoint_target_files(subtasks: list[dict[str, Any]]) -> bool:
+    """仅当至少 2 个子任务都明确了非空且互不重叠的 target_files 时，才允许启用并行军团"""
+    seen: set[str] = set()
+    non_empty_count = 0
+    for st in subtasks:
+        files = {str(f).strip().lstrip("./") for f in (st.get("target_files") or []) if str(f).strip()}
+        if not files:
+            continue
+        non_empty_count += 1
+        if seen & files:
+            return False
+        seen.update(files)
+    return non_empty_count >= 2
+
 
 def parse_json_payload(text: str) -> dict[str, Any]:
     cleaned = text.strip()
@@ -88,13 +153,18 @@ def planner_node(
     base_budget = int(getattr(settings, "MAX_TASK_TOKENS", 10_000_000) or 10_000_000)
     task_token_budget = max(500_000, int(base_budget * task_budget_ratio))
     round_token_limit = max(250_000, int(task_token_budget * round_budget_ratio))
+    current_duration = state.get("max_duration_seconds")
+    if current_duration is None or current_duration >= 3600:
+        max_duration_seconds = max(int(current_duration or 3600), _DIFFICULTY_MAX_DURATION[difficulty_score])
+    else:
+        max_duration_seconds = int(current_duration)
     needs_human = bool(parsed.get("needs_human", False))
     escalation_reason = str(parsed.get("escalation_reason") or "").strip()
     plan_summary = str(parsed.get("plan_summary") or "").strip()
-    raw_stage_plan = parsed.get("stage_plan") if isinstance(parsed.get("stage_plan"), list) else []
-    stage_plan = [str(s).strip() for s in raw_stage_plan if str(s).strip()][:6]
-    raw_checklist = parsed.get("verification_checklist") if isinstance(parsed.get("verification_checklist"), list) else []
-    verification_checklist = [str(c).strip() for c in raw_checklist if str(c).strip()][:8]
+    stage_plan = _normalize_string_list(parsed.get("stage_plan"), limit=6)
+    if not stage_plan and not needs_human:
+        stage_plan = list(_DEFAULT_THREE_STAGE_PLAN if difficulty_score >= 3 else _DEFAULT_SIMPLE_STAGE_PLAN)
+    verification_checklist = _normalize_string_list(parsed.get("verification_checklist"), limit=8)
     raw_mode = str(parsed.get("execution_mode") or "single").strip().lower()
     raw_subtasks = parsed.get("subtasks") if isinstance(parsed.get("subtasks"), list) else []
     subtasks: list[dict[str, Any]] = []
@@ -111,7 +181,11 @@ def planner_node(
             "target_files": [str(f).strip() for f in (item.get("target_files") or []) if str(f).strip()],
         })
 
-    execution_mode = "parallel" if (raw_mode == "parallel" and difficulty_score >= 4 and len(subtasks) >= 2) else "single"
+    execution_mode = (
+        "parallel"
+        if (raw_mode == "parallel" and difficulty_score >= 4 and len(subtasks) >= 2 and _has_disjoint_target_files(subtasks))
+        else "single"
+    )
     if execution_mode != "parallel":
         subtasks = []
     shared_contract = str(parsed.get("shared_contract") or "").strip() if execution_mode == "parallel" else ""
@@ -157,6 +231,7 @@ def planner_node(
         "recursion_limit": recursion_limit,
         "task_token_budget": task_token_budget,
         "round_token_limit": round_token_limit,
+        "max_duration_seconds": max_duration_seconds,
         "execution_mode": execution_mode,
         "stage_plan": stage_plan,
         "verification_checklist": verification_checklist,

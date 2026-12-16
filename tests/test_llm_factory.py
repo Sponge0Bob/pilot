@@ -41,6 +41,9 @@ def test_create_chat_llm_overrides_and_extra_body():
         "chat_template_kwargs": {"enable_thinking": False},
     }
 
+    llm_effort = create_chat_llm(reasoning_effort="medium")
+    assert llm_effort.reasoning_effort == "medium"
+
 
 def test_get_coder_runner_uses_settings_and_factory():
     from app.agents.coder.runner import DeepAgentsLangGraphRunner, get_coder_runner

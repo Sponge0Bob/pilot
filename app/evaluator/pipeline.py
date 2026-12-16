@@ -14,14 +14,14 @@ logger = logging.getLogger(__name__)
 class TaskAdmissionPipeline:
     """第一关：任务书准入评估与智能建单管道 (支持 AI 架构师增强与 FastMCP 内存探查)"""
 
-    def __init__(self, use_architect_agent: bool = False):
+    def __init__(self, use_architect_agent: bool = False, engine: Optional[str] = None):
         from app.gitlab.issues import GitLabIssueService
         self.precheck_service = TaskPrecheckService
         self.issue_service = GitLabIssueService
         self.use_architect_agent = use_architect_agent
         if use_architect_agent:
-            from app.agents.evaluator import RequirementArchitectAgent
-            self.architect_agent = RequirementArchitectAgent()
+            from app.agents.evaluator import get_architect_agent
+            self.architect_agent = get_architect_agent(engine=engine)
             self.reviewer_agent = None
         else:
             self.architect_agent = None

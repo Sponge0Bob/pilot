@@ -35,21 +35,25 @@ from app.worktree.security import (
 )
 
 
-_HOST_SYSTEM_PREFIXES = (
+_ALWAYS_HOST_PREFIXES = (
     "/etc/",
     "/usr/",
-    "/var/",
-    "/bin/",
-    "/sbin/",
-    "/lib/",
     "/proc/",
     "/sys/",
     "/dev/",
     "/root/",
     "/home/",
+)
+
+_REPO_AMBIGUOUS_PREFIXES = (
     "/tmp/",
+    "/bin/",
+    "/lib/",
+    "/var/",
     "/opt/",
 )
+
+_HOST_SYSTEM_PREFIXES = _ALWAYS_HOST_PREFIXES + _REPO_AMBIGUOUS_PREFIXES
 
 
 _WIN_ABS_RE = re.compile(r"^[A-Za-z]:[/\\]|^\\\\")
@@ -85,13 +89,34 @@ class WorktreeSandboxBackend(SandboxBackendProtocol):
     def id(self) -> str:
         return f"worktree:{self.worktree_root.name}"
 
+    def _is_repo_relative_slash_path(self, p: str) -> bool:
+        """deepagents 会把工作区相对路径规范化为 /xxx，若工作区存在同名顶层目录（如 tmp/、lib/、bin/）则视为工作区路径"""
+        if not p.startswith(_REPO_AMBIGUOUS_PREFIXES):
+            return False
+        top_dir = p.lstrip("/").split("/", 1)[0]
+        return bool(top_dir) and (self.worktree_root / top_dir).is_dir()
+
+    def _norm_dir(self, path: str | None) -> str:
+        if path is not None and isinstance(path, str):
+            p = path.strip()
+            if self._is_repo_relative_slash_path(p):
+                return p.lstrip("/") or "."
+        return _normalize_dir_path(path)
+
+    def _norm_file(self, path: str) -> str:
+        if isinstance(path, str):
+            p = path.strip()
+            if self._is_repo_relative_slash_path(p):
+                return p.lstrip("/")
+        return _normalize_file_path(path)
+
     def _rel_str(self, target: Path) -> str:
         rel = target.relative_to(self.worktree_root)
         return "." if str(rel) == "." else rel.as_posix()
 
     def ls(self, path: str = ".") -> LsResult:
         try:
-            target = resolve_safe_path(self.worktree_root, _normalize_dir_path(path))
+            target = resolve_safe_path(self.worktree_root, self._norm_dir(path))
             if not target.exists():
                 return LsResult(error=f"目录不存在: {path}")
             if not target.is_dir():
@@ -123,7 +148,7 @@ class WorktreeSandboxBackend(SandboxBackendProtocol):
 
     def read(self, file_path: str, offset: int = 0, limit: int = 2000) -> ReadResult:
         try:
-            target = resolve_safe_path(self.worktree_root, _normalize_file_path(file_path))
+            target = resolve_safe_path(self.worktree_root, self._norm_file(file_path))
             if not target.exists():
                 return ReadResult(error=f"文件不存在: {file_path}")
             if not target.is_file():
@@ -156,7 +181,7 @@ class WorktreeSandboxBackend(SandboxBackendProtocol):
 
     def write(self, file_path: str, content: str) -> WriteResult:
         try:
-            target = resolve_safe_path(self.worktree_root, _normalize_file_path(file_path))
+            target = resolve_safe_path(self.worktree_root, self._norm_file(file_path))
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(content, encoding="utf-8")
             return WriteResult(path=self._rel_str(target))
@@ -173,7 +198,7 @@ class WorktreeSandboxBackend(SandboxBackendProtocol):
         replace_all: bool = False,
     ) -> EditResult:
         try:
-            target = resolve_safe_path(self.worktree_root, _normalize_file_path(file_path))
+            target = resolve_safe_path(self.worktree_root, self._norm_file(file_path))
             if not target.is_file():
                 return EditResult(error=f"文件不存在: {file_path}")
 
@@ -194,7 +219,7 @@ class WorktreeSandboxBackend(SandboxBackendProtocol):
 
     def delete(self, file_path: str) -> DeleteResult:
         try:
-            target = resolve_safe_path(self.worktree_root, _normalize_file_path(file_path))
+            target = resolve_safe_path(self.worktree_root, self._norm_file(file_path))
             if not target.exists():
                 return DeleteResult(error=f"文件不存在: {file_path}")
             if target.is_dir():
@@ -288,7 +313,9 @@ class WorktreeSandboxBackend(SandboxBackendProtocol):
 
     def execute(self, command: str, timeout: int | None = None) -> ExecuteResponse:
         try:
-            res = run_sandboxed_command(self.worktree_root, command, timeout=timeout)
+            # 允许命令在系统 /tmp/（如 /tmp/abpilot_eval_*）创建、读写和清理临时脚本与评测输出，
+            # 同时保持 worktree_root 之外其他宿主机路径及文件工具的严格沙箱隔离。
+            res = run_sandboxed_command(self.worktree_root, command, timeout=timeout, allow_tmp=True)
             combined = res.stdout
             if res.stderr:
                 combined = f"{combined}\n[stderr]\n{res.stderr}".strip() if combined else f"[stderr]\n{res.stderr}"

@@ -22,6 +22,136 @@ def _trace_ts() -> str:
     return datetime.now().strftime("%H:%M:%S")
 
 
+def build_architect_user_content(
+    *,
+    project_id: int,
+    base_branch: str,
+    title: str,
+    raw_markdown: str,
+    env_label: str,
+    explicit_target_env: Optional[str],
+    parent_task_context: Optional[str] = None,
+) -> str:
+    """构造 Gate 1 需求架构师的用户提示词（供 LangGraph 与 Claude Code 双引擎共用）"""
+    user_content = (
+        f"【目标项目参数】:\n"
+        f"- GitLab 项目 ID: {project_id}\n"
+        f"- 基准分支 (Base Branch): {base_branch}\n"
+        f"- 运行环境配置: {env_label}"
+        + (
+            f"（调用 check_runtime_environment 时传入 target_env=\"{explicit_target_env}\"）\n"
+            if explicit_target_env
+            else "（未在表单指定，请先调用 list_host_environments 并结合任务书与仓库清单定位真实环境后传入 target_env 核验，若无法匹配则必须拦截）\n"
+        )
+        + f"- 任务标题 (Title): {title}\n\n"
+        f"【用户提交的原始任务书 (Task.md)】:\n"
+        f"{raw_markdown}\n\n"
+    )
+    if parent_task_context:
+        user_content += (
+            f"【多轮修正上下文 (上一轮审查与驳回历史)】:\n"
+            f"{parent_task_context}\n\n"
+            f"【本轮审查军规】：本任务是开发者针对上一轮驳回意见做出的修正版本。请重点评估用户本次修改是否已经排除了上一轮指出的核心卡点！若关键缺陷已纠偏且方案可行，请积极给予准入通过 (can_proceed_to_issue = true)！\n\n"
+        )
+    user_content += (
+        f"请自主调用工具探查真实物理测试数据、仓库代码，并结合用户描述与工程技术栈调用 `check_runtime_environment` 核验宿主机编译/运行环境（及 Git Worktree 可迁移性），然后给出 0-5 级风险定级与重构方案。\n"
+        f"⚠️ 工具调用铁律：调用任何 GitLab 工具时，必须严格传入 `project_id={project_id}` 和 `ref=\"{base_branch}\"`，严禁使用 `project_id=1` 等猜测值！"
+    )
+    return user_content
+
+
+def record_tool_audit(
+    tool_name: str,
+    tool_args: Any,
+    result_str: str,
+    confirmed_repo_paths: set[str],
+    gate1_audit_items: List[str],
+    latest_env_blockers: List[str],
+    inferred_target_env: Optional[str],
+) -> tuple[List[str], Optional[str]]:
+    """记录仓库文件核实、宿主机路径与运行环境校验结果，返回更新后的阻断项与推断环境。"""
+    if tool_name == "list_repository_tree":
+        for repo_p in re.findall(r"""["']path["']:\s*["']([^"']+)["']""", result_str):
+            confirmed_repo_paths.add(repo_p.lstrip("./"))
+    elif tool_name == "get_file_contents" and isinstance(tool_args, dict):
+        fp = str(tool_args.get("file_path") or "").strip().lstrip("./")
+        if not result_str.startswith(("获取文件内容失败", "工具执行异常", "Error")):
+            if fp:
+                confirmed_repo_paths.add(fp)
+                gate1_audit_items.append(f"[REPO_FILE] `{fp}` -> [OK] 远端分支内已核实存在")
+        elif fp:
+            gate1_audit_items.append(f"[REPO_FILE] `{fp}` -> [MISSING] {result_str.splitlines()[0][:120]}")
+    elif tool_name == "check_filesystem_path" and isinstance(tool_args, dict):
+        ps = str(tool_args.get("path_str") or "").strip()
+        first_line = result_str.splitlines()[0].strip() if result_str.strip() else ""
+        gate1_audit_items.append(f"[HOST_PATH] `{ps}` -> {first_line[:160]}")
+    elif tool_name == "list_host_environments":
+        proj_d = str(tool_args.get("project_dir") or "").strip() if isinstance(tool_args, dict) else ""
+        note = f" (project_dir=`{proj_d}`)" if proj_d else ""
+        gate1_audit_items.append(f"[HOST_ENV_DISCOVERY]{note} -> 已扫描宿主机 Conda/工具链与本地环境")
+    elif tool_name == "check_runtime_environment":
+        latest_env_blockers = [
+            line.strip()
+            for line in result_str.splitlines()
+            if line.strip().startswith(("- [MISSING]", "- [ENV_MISMATCH]", "- [WORKTREE_RISK]"))
+        ]
+        if isinstance(tool_args, dict) and tool_args.get("target_env") and not latest_env_blockers:
+            inferred_target_env = str(tool_args["target_env"]).strip()
+        for line in result_str.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("- ["):
+                gate1_audit_items.append(f"[RUNTIME_ENV] {stripped[2:]}")
+    return latest_env_blockers, inferred_target_env
+
+
+def apply_gate1_guardrails(
+    decision: ArchitectDecision,
+    raw_markdown: str,
+    confirmed_repo_paths: set[str],
+    latest_env_blockers: List[str],
+    gate1_audit_items: List[str],
+    trace: List[str],
+) -> ArchitectDecision:
+    """执行 Gate 1 确定性环境/Worktree 硬门禁与路径收敛审计"""
+    from .tools.env_tools import _find_runtime_env_mutations
+    from app.agents.evaluator.schemas import apply_path_rewrites
+
+    markdown_env_blockers: List[str] = []
+    for snippet in re.findall(r"`([^`\n]+)`", raw_markdown):
+        for mut in _find_runtime_env_mutations(snippet):
+            markdown_env_blockers.append(
+                f"- [ENV_MISMATCH] 任务书包含现场新建/安装系统或 Conda 环境指令（`{mut}`），禁止盲跑，请提前配好环境并在提单时切换选用有效环境。"
+            )
+
+    active_env_blockers = RequirementArchitectAgent._filter_unresolved_env_blockers(
+        latest_env_blockers + markdown_env_blockers,
+        confirmed_repo_paths,
+    )
+    if decision.can_proceed_to_issue and active_env_blockers:
+        blocker_text = "\n".join(active_env_blockers)
+        trace.append(f"[{_trace_ts()}] [ENV GATE BLOCKED] 检测到未消除的环境或 Worktree 风险，强制驳回:\n{blocker_text}")
+        decision.risk_level = max(decision.risk_level, 3)
+        if decision.risk_level == 3:
+            decision.risk_level_name = "LEVEL_3_HIGH"
+        decision.can_proceed_to_issue = False
+        decision.feedback_to_user = (
+            "宿主机运行环境、指定环境依赖或 Git Worktree 可迁移性核查未通过，已阻断立项（请更换合适环境或调整测试命令后重提）：\n"
+            f"{blocker_text}"
+        )
+        decision.risk_analysis = (
+            f"{decision.risk_analysis}\n\n[环境硬门禁拦截] 以下环境或 Worktree 风险未解决：\n{blocker_text}"
+        ).strip()
+
+    _, applied_rewrites = apply_path_rewrites(raw_markdown, getattr(decision, "path_rewrites", None))
+    for rw in applied_rewrites:
+        gate1_audit_items.append(f"[PATH_REWRITE] `{rw['from']}` -> `{rw['to']}` ({rw['reason']})")
+
+    if gate1_audit_items:
+        dedup_audit = list(dict.fromkeys(gate1_audit_items))
+        trace.append(f"[{_trace_ts()}] [GATE 1 AUDIT]\n" + "\n".join(f"  - {item}" for item in dedup_audit))
+    return decision
+
+
 _ARCHITECT_DECISION_KEYS = (
     "risk_level",
     "risk_level_name",
@@ -110,31 +240,16 @@ class RequirementArchitectAgent:
         )
         logger.info(f"需求架构师智能体启动: 项目ID={project_id}, 基准分支={base_branch}, 环境={env_label}, 标题={title}, 多轮上下文={bool(parent_task_context)}")
 
-        user_content = (
-            f"【目标项目参数】:\n"
-            f"- GitLab 项目 ID: {project_id}\n"
-            f"- 基准分支 (Base Branch): {base_branch}\n"
-            f"- 运行环境配置: {env_label}"
-            + (
-                f"（调用 check_runtime_environment 时传入 target_env=\"{explicit_target_env}\"）\n"
-                if explicit_target_env
-                else "（未在表单指定，请先调用 list_host_environments 并结合任务书与仓库清单定位真实环境后传入 target_env 核验，若无法匹配则必须拦截）\n"
-            )
-            + f"- 任务标题 (Title): {title}\n\n"
-            f"【用户提交的原始任务书 (Task.md)】:\n"
-            f"{raw_markdown}\n\n"
-        )
         if parent_task_context:
             self._log_trace(trace, f"[CONTEXT] 注入多轮修正上下文:\n{parent_task_context.strip()}")
-            user_content += (
-                f"【多轮修正上下文 (上一轮审查与驳回历史)】:\n"
-                f"{parent_task_context}\n\n"
-                f"【本轮审查军规】：本任务是开发者针对上一轮驳回意见做出的修正版本。请重点评估用户本次修改是否已经排除了上一轮指出的核心卡点！若关键缺陷已纠偏且方案可行，请积极给予准入通过 (can_proceed_to_issue = true)！\n\n"
-            )
-
-        user_content += (
-            f"请自主调用工具探查真实物理测试数据、仓库代码，并结合用户描述与工程技术栈调用 `check_runtime_environment` 核验宿主机编译/运行环境（及 Git Worktree 可迁移性），然后给出 0-5 级风险定级与重构方案。\n"
-            f"⚠️ 工具调用铁律：调用任何 GitLab 工具时，必须严格传入 `project_id={project_id}` 和 `ref=\"{base_branch}\"`，严禁使用 `project_id=1` 等猜测值！"
+        user_content = build_architect_user_content(
+            project_id=project_id,
+            base_branch=base_branch,
+            title=title,
+            raw_markdown=raw_markdown,
+            env_label=env_label,
+            explicit_target_env=explicit_target_env,
+            parent_task_context=parent_task_context,
         )
 
         messages = [
@@ -236,37 +351,15 @@ class RequirementArchitectAgent:
                     result_str = str(tool_result)
 
                     # 记录已通过仓库工具核实的入库路径、路径/环境核验清单及最近一次宿主机环境校验硬阻断项
-                    if tool_name == "list_repository_tree":
-                        for repo_p in re.findall(r"""["']path["']:\s*["']([^"']+)["']""", result_str):
-                            confirmed_repo_paths.add(repo_p.lstrip("./"))
-                    elif tool_name == "get_file_contents" and isinstance(tool_args, dict):
-                        fp = str(tool_args.get("file_path") or "").strip().lstrip("./")
-                        if not result_str.startswith(("获取文件内容失败", "工具执行异常", "Error")):
-                            if fp:
-                                confirmed_repo_paths.add(fp)
-                                gate1_audit_items.append(f"[REPO_FILE] `{fp}` -> [OK] 远端分支内已核实存在")
-                        elif fp:
-                            gate1_audit_items.append(f"[REPO_FILE] `{fp}` -> [MISSING] {result_str.splitlines()[0][:120]}")
-                    elif tool_name == "check_filesystem_path" and isinstance(tool_args, dict):
-                        ps = str(tool_args.get("path_str") or "").strip()
-                        first_line = result_str.splitlines()[0].strip() if result_str.strip() else ""
-                        gate1_audit_items.append(f"[HOST_PATH] `{ps}` -> {first_line[:160]}")
-                    elif tool_name == "list_host_environments":
-                        proj_d = str(tool_args.get("project_dir") or "").strip() if isinstance(tool_args, dict) else ""
-                        note = f" (project_dir=`{proj_d}`)" if proj_d else ""
-                        gate1_audit_items.append(f"[HOST_ENV_DISCOVERY]{note} -> 已扫描宿主机 Conda/工具链与本地环境")
-                    elif tool_name == "check_runtime_environment":
-                        latest_env_blockers = [
-                            line.strip()
-                            for line in result_str.splitlines()
-                            if line.strip().startswith(("- [MISSING]", "- [ENV_MISMATCH]", "- [WORKTREE_RISK]"))
-                        ]
-                        if isinstance(tool_args, dict) and tool_args.get("target_env") and not latest_env_blockers:
-                            inferred_target_env = str(tool_args["target_env"]).strip()
-                        for line in result_str.splitlines():
-                            stripped = line.strip()
-                            if stripped.startswith("- ["):
-                                gate1_audit_items.append(f"[RUNTIME_ENV] {stripped[2:]}")
+                    latest_env_blockers, inferred_target_env = record_tool_audit(
+                        tool_name,
+                        tool_args,
+                        result_str,
+                        confirmed_repo_paths,
+                        gate1_audit_items,
+                        latest_env_blockers,
+                        inferred_target_env,
+                    )
 
                     if len(result_str) > 16000:
                         result_str = result_str[:16000] + f"\n... [工具返回超长已安全截断，原长 {len(result_str)} 字符，请改用 grep_repository 或分段读取]"
@@ -329,45 +422,14 @@ class RequirementArchitectAgent:
             if repaired_decision is not None:
                 decision = repaired_decision
 
-        # 兜底检查任务书正文中是否隐藏了现场建环境/系统安装包命令（防止 LLM 漏传给 check_runtime_environment）
-        markdown_env_blockers: List[str] = []
-        for snippet in re.findall(r"`([^`\n]+)`", raw_markdown):
-            for mut in _find_runtime_env_mutations(snippet):
-                markdown_env_blockers.append(
-                    f"- [ENV_MISMATCH] 任务书包含现场新建/安装系统或 Conda 环境指令（`{mut}`），禁止盲跑，请提前配好环境并在提单时切换选用有效环境。"
-                )
-
-        # 确定性环境与 Git Worktree 可迁移性硬门禁收敛：排除已被证实入库的相对路径后，若有缺失或未入库风险则强制拦截
-        active_env_blockers = self._filter_unresolved_env_blockers(
-            latest_env_blockers + markdown_env_blockers,
+        decision = apply_gate1_guardrails(
+            decision,
+            raw_markdown,
             confirmed_repo_paths,
+            latest_env_blockers,
+            gate1_audit_items,
+            trace,
         )
-        if decision.can_proceed_to_issue and active_env_blockers:
-            blocker_text = "\n".join(active_env_blockers)
-            self._log_trace(trace, f"[ENV GATE BLOCKED] 检测到未消除的环境或 Worktree 风险，强制驳回:\n{blocker_text}")
-            decision.risk_level = max(decision.risk_level, 3)
-            if decision.risk_level == 3:
-                decision.risk_level_name = "LEVEL_3_HIGH"
-            decision.can_proceed_to_issue = False
-            decision.feedback_to_user = (
-                "宿主机运行环境、指定环境依赖或 Git Worktree 可迁移性核查未通过，已阻断立项（请更换合适环境或调整测试命令后重提）：\n"
-                f"{blocker_text}"
-            )
-            decision.risk_analysis = (
-                f"{decision.risk_analysis}\n\n[环境硬门禁拦截] 以下环境或 Worktree 风险未解决：\n{blocker_text}"
-            ).strip()
-
-        from app.agents.evaluator.schemas import apply_path_rewrites
-        _, applied_rewrites = apply_path_rewrites(raw_markdown, getattr(decision, "path_rewrites", None))
-        for rw in applied_rewrites:
-            gate1_audit_items.append(f"[PATH_REWRITE] `{rw['from']}` -> `{rw['to']}` ({rw['reason']})")
-
-        if gate1_audit_items:
-            dedup_audit = list(dict.fromkeys(gate1_audit_items))
-            self._log_trace(
-                trace,
-                "[GATE 1 AUDIT]\n" + "\n".join(f"  - {item}" for item in dedup_audit),
-            )
 
         self.last_token_usage = token_tracker.to_dict()
         self._log_trace(

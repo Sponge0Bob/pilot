@@ -92,23 +92,42 @@ def find_hollow_tests_in_diff(diff_patch: str) -> list[str]:
 
 
 _SOURCE_CODE_EXTS = (".rs", ".py", ".go", ".ts", ".tsx", ".js", ".jsx", ".c", ".cc", ".cpp", ".h", ".hpp", ".java", ".kt", ".html", ".css")
-_DATA_ARTIFACT_EXTS = (".csv", ".tsv", ".json", ".txt", ".log")
+_DATA_ARTIFACT_EXTS = (".csv", ".tsv", ".json", ".jsonl", ".txt", ".log", ".parquet")
+_BATCH_ARTIFACT_THRESHOLD = 5
+_TEST_FIXTURE_DIRS = ("tests/", "test/", "fixtures/", "testdata/")
 
 
 def _find_suspect_temp_files(changed_files: list[str], task_markdown: str) -> list[str]:
-    """识别未在 Task.md 中提及的疑似临时/日志/评测产物，供 Reviewer 对照需求核验"""
+    """识别未在 Task.md 中提及的疑似临时调试脚本或大批量临时评测产物，供 Reviewer 对照需求核验"""
     task_lower = (task_markdown or "").lower()
     suspects: list[str] = []
+    unrequested_data_files: list[str] = []
+
     for f in changed_files or []:
         norm = str(f).replace("\\", "/").strip()
         lower = norm.lower()
-        if lower in task_lower:
-            continue
-        is_tmp_or_eval = any(seg in lower for seg in ("/tmp/", "tmp/", "eval_out", "artifacts"))
         basename = lower.rsplit("/", 1)[-1]
-        is_tmp_script = basename == "run_tests.sh" or basename.startswith(("run_test", "debug_", "verify_"))
-        if lower.endswith((".log", ".tmp")) or is_tmp_script or (is_tmp_or_eval and lower.endswith(_DATA_ARTIFACT_EXTS)):
+        if lower in task_lower or (len(basename) >= 5 and basename in task_lower):
+            continue
+        is_tmp_or_eval = any(
+            seg in lower for seg in ("/tmp/", "tmp/", "eval_out", "eval_tmp", "scratch", "artifacts")
+        )
+        is_tmp_script = basename == "run_tests.sh" or basename.startswith(
+            ("run_test", "debug_", "verify_", "tmp_", "temp_", "scratch_", "repro_")
+        )
+        if (
+            lower.endswith((".log", ".tmp", ".bak", ".orig"))
+            or is_tmp_script
+            or (is_tmp_or_eval and lower.endswith(_DATA_ARTIFACT_EXTS))
+        ):
             suspects.append(norm)
+        elif lower.endswith(_DATA_ARTIFACT_EXTS) and not any(
+            lower.startswith(d) or f"/{d}" in lower for d in _TEST_FIXTURE_DIRS
+        ):
+            unrequested_data_files.append(norm)
+
+    if len(unrequested_data_files) >= _BATCH_ARTIFACT_THRESHOLD:
+        suspects.extend(unrequested_data_files)
     return suspects
 
 
@@ -171,7 +190,9 @@ def reviewer_node(
 
     suspect_tmp = _find_suspect_temp_files(changed_files, state.get("task_markdown", ""))
     suspect_block = (
-        f"\n- ⚠️ **疑似未要求的临时/日志产物（请对照 Task.md 核实，若非需求要求请打回清理）**：{', '.join(suspect_tmp[:12])}"
+        "\n- ⚠️ **疑似未要求的临时/日志产物（请对照 Task.md 核实：若 Task.md 明确要求该产物切勿误杀；"
+        "若非需求要求请打回，并在 report 中明确提示 Coder 将其迁往系统 `/tmp/` 隔离目录如 `/tmp/abpilot_eval_*` 并从 worktree 移除）**："
+        f"{', '.join(suspect_tmp[:12])}"
         if suspect_tmp
         else ""
     )
@@ -278,6 +299,13 @@ def reviewer_node(
         if failed_items and passed:
             passed = False
             report = f"REJECT: 以下核验项未通过或缺少实测证据 ({', '.join(failed_items)})。\n{report}"
+
+    if not passed and suspect_tmp and "/tmp/" not in report:
+        report = (
+            f"{report}\n[临时文件清理指引] 检测到疑似未要求的临时调试脚本或临时评测产物 "
+            f"({', '.join(suspect_tmp[:12])})；若非 Task.md 明确要求提交的正式产物，"
+            "请将其迁往系统 /tmp/ 隔离目录（如 /tmp/abpilot_eval_*）并从 worktree 中移除。"
+        )
 
     msg = f"[ReviewerAgent] 走查结论: {'PASS' if passed else 'REJECT'} | {report[:120]}"
     logs.append(msg)

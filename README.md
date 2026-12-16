@@ -15,9 +15,12 @@
 **Pilot (`ab-pilot`)** 将传统“人工提需求 → 查代码 → 改代码 → 跑测试 → 提 MR”的研发链路自动化：
 
 - **统一机器人接入**：只需在 `.env` 配置一个 GitLab Bot Token（支持 GitLab.com 与自建/内网 GitLab 12.x+），即可连接你的仓库。
+- **双引擎两条技术路线（按协议自动路由）**：
+  - **路线 A — LangGraph 引擎（OpenAI 协议）**：适用 DeepSeek / OpenAI / Qwen / vLLM / Ollama；Stage 1 由 `RequirementArchitectAgent` 探查评估，Stage 2 由 `LangGraph + DeepAgents` 状态机执行编码、自愈测试与独立 Code Review。
+  - **路线 B — Claude Code SDK 引擎（Anthropic 协议）**：在 `.env` 配置 `ANTHROPIC_API_KEY` / `ANTHROPIC_BASE_URL` / `ANTHROPIC_MODEL` 后自动切换；Stage 1 由 `ClaudeCodeArchitectAgent` 探查，Stage 2 由 `claude-agent-sdk` 驱动编码、验证与断点会话恢复。
 - **双关流水线门禁**：
-  - **Stage 1（准入与立项）**：先做物理前置核验（分支存在性、测试资产可达性），再由 `RequirementArchitectAgent` 通过 **FastMCP** 免克隆只读探查目标仓库源码，完成 **0-5 级安全/可行性定级**；通过后生成 Issue 预览，经人工确认再正式建单。
-  - **Stage 2（隔离编码与交付）**：基于本地 Bare 缓存池秒级创建独立 `git worktree` 沙箱，驱动 **LangGraph + DeepAgents** 编码引擎完成代码探索、编辑、测试自愈与独立 Code Review；通过后自动提交并推送分支，关联 `Closes #IssueID` 发起 GitLab Merge Request（无测试环境时自动降级为静态编译走查并发起 Draft MR）。
+  - **Stage 1（准入与立项）**：物理前置核验（分支存在性、测试资产与运行环境可达性）+ FastMCP 免克隆只读源码探查 + **0-5 级安全/可行性定级**；通过后生成 Issue 预览，人工确认再建单。
+  - **Stage 2（隔离编码与交付）**：基于本地 Bare 缓存池秒级创建独立 `git worktree` 沙箱完成编码与测试；通过后自动提交并推送分支，关联 `Closes #IssueID` 发起 GitLab Merge Request（无测试环境时自动降级为静态编译走查并发起 Draft MR）。
 - **白盒可观测与断点续跑**：Web 看板支持多轮 `Run N` 阶段流转追踪、全链路 Token / Prefix Cache 统计、结构化工具调用日志，以及基于 Checkpoint 的失败原地续跑。
 
 ---
@@ -26,14 +29,21 @@
 
 ```mermaid
 graph TD
-    S1["1. 网页提交需求 (仓库 / 分支 / Markdown 任务书)"] --> S2["2. Stage 1：物理前置探查 + FastMCP 免克隆架构师走查 (0-5级风控)"]
+    S1["1. 网页提交需求 (仓库 / 分支 / Markdown 任务书)"] --> Route{"自动引擎路由 (按 .env 协议)"}
+    Route -->|"OpenAI 协议 (默认)"| G1_LG["Stage 1 路线 A：LangGraph 架构师 (FastMCP 探查 + 0-5级风控)"]
+    Route -->|"Anthropic 协议 (配置 ANTHROPIC_*)"| G1_CC["Stage 1 路线 B：Claude Code SDK 架构师 (FastMCP 探查 + 0-5级风控)"]
+    G1_LG --> S2{"准入裁决"}
+    G1_CC --> S2
     S2 -->|"未通过"| S2_Rej["驳回并给出诊断建议 (支持修改重提)"]
     S2 -->|"通过：生成拟建 Issue 预览"| S3["3. 人工确认立项 ➔ 创建 GitLab Issue"]
     S3 --> S4["4. Stage 2：Bare 缓存池同步 + 独立 git worktree 沙箱隔离"]
-    S4 --> S5["5. LangGraph 编码引擎 (多 Agent 探索 / 编辑 / 测试自愈 / 独立 Review)"]
-    S5 -->|"失败或需澄清 (保留 Checkpoint)"| S5_Fail["标记 FAILED / NEEDS_HUMAN，支持原地续跑或人工介入"]
-    S5 -->|"单测 & Review 通过"| S6["6. 自动 commit + push 分支并创建 GitLab MR"]
-    S5 -->|"无目标单测但静态编译通过"| S6_Draft["6. 自动创建 Draft / WIP MR (需人工复核)"]
+    S4 --> S5_LG["路线 A：LangGraph + DeepAgents 编码 / 自愈 / Review"]
+    S4 --> S5_CC["路线 B：Claude Code SDK 编码 / 测试 / 会话续跑"]
+    S5_LG --> Gate2{"交付校验"}
+    S5_CC --> Gate2
+    Gate2 -->|"失败或需澄清 (保留 Checkpoint / Session)"| S5_Fail["标记 FAILED / NEEDS_HUMAN，支持原地续跑或人工介入"]
+    Gate2 -->|"单测 & Review 通过"| S6["6. 自动 commit + push 分支并创建 GitLab MR"]
+    Gate2 -->|"无目标单测但静态编译通过"| S6_Draft["6. 自动创建 Draft / WIP MR (需人工复核)"]
     S6 --> Cleanup["安全清理临时 Worktree 目录"]
     S6_Draft --> Cleanup
     S5_Fail --> Cleanup
@@ -43,9 +53,9 @@ graph TD
 
 ## 三、技术栈与关键特性
 
-1. **大模型接入（标准 OpenAI 协议兼容）**
-   - 支持 **DeepSeek、OpenAI、Qwen、vLLM、Ollama** 等任意 OpenAI 兼容接口。
-   - 支持高难度任务（难度 3-5）按需切换思考参数（`LLM_THINKING_*`），常规云端 API 保持标准参数零污染。
+1. **双智能体引擎与大模型接入（自动路由）**
+   - **LangGraph + DeepAgents 引擎（OpenAI 协议）**：支持 **DeepSeek、OpenAI、Qwen、vLLM、Ollama** 等任意 OpenAI 兼容接口；支持高难度任务（难度 3-5）按需切换思考参数（`LLM_THINKING_*`）与推理强度（`LLM_REASONING_EFFORT`）。
+   - **Claude Code SDK 引擎（Anthropic 协议）**：在 `.env` 配置 `ANTHROPIC_API_KEY` / `ANTHROPIC_BASE_URL` / `ANTHROPIC_MODEL` 后自动启用 `claude-agent-sdk` 驱动 Gate 1/2，并支持断点会话恢复。
    - 内置上下文 75% 自动摘要压缩、动态 Token 预算与循环看门狗（Watchdog）熔断。
 2. **物理隔离与沙箱安全**
    - 每个任务在 `.worktrees/tasks/task_{id}` 独立分支执行，完工自动清理，不污染主仓。
@@ -92,7 +102,9 @@ uv run python manage.py runserver 0.0.0.0:8000
 
 | 配置项 | 说明 |
 | :--- | :--- |
-| `LLM_API_KEY` / `LLM_BASE_URL` / `LLM_MODEL` | 大模型接口鉴权、端点与模型名（vLLM/Ollama 本地免密可填 `EMPTY`） |
+| `LLM_API_KEY` / `LLM_BASE_URL` / `LLM_MODEL` | OpenAI 兼容大模型接口鉴权、端点与模型名（vLLM/Ollama 本地免密可填 `EMPTY`） |
+| `ANTHROPIC_API_KEY` / `ANTHROPIC_BASE_URL` / `ANTHROPIC_MODEL` | 可选：配置后自动路由至 `claude-agent-sdk`（Anthropic 兼容协议）双引擎模式 |
+| `LLM_REASONING_EFFORT` | 可选：推理强度覆盖（如 `low` / `medium` / `high`，按模型支持开启） |
 | `GITLAB_URL` / `GITLAB_PRIVATE_TOKEN` | GitLab 地址与机器人 Token；自签名证书或 HTTP 内网实例可设 `GITLAB_SSL_VERIFY=false` |
 | `DEFAULT_BASE_BRANCH` | 默认基准分支（默认 `dev`，可按项目习惯改为 `main` 等） |
 | `ALLOW_REGISTRATION` | 是否开放网页端自助注册（默认 `false` 单用户受控模式） |

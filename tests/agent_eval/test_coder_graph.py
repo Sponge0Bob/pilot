@@ -447,28 +447,6 @@ def test_reviewer_node_recovers_from_empty_thinking_content(tmp_path: Path):
     assert "兜底输出成功" in out["review_report"]
 
 
-def test_shared_message_board_thread_safe_and_bounded():
-    """验证 SharedMessageBoard 支持并发非阻塞读写、实时日志与消息上限"""
-    from concurrent.futures import ThreadPoolExecutor
-    from app.agents.coder.nodes.army import SharedMessageBoard
-
-    board_logs: list[str] = []
-    board = SharedMessageBoard(max_messages=10, log_cb=board_logs.append)
-
-    def _post(idx: int):
-        return board.post(f"w{idx}", "api", f"msg-{idx}")
-
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        results = list(pool.map(_post, range(12)))
-
-    ok_count = sum(1 for r in results if r.get("ok"))
-    assert ok_count == 10
-    assert len(board.read(since_seq=0, limit=20)) == 10
-    assert len(board.read(since_seq=8, limit=20)) == 2
-    assert len(board_logs) == 10
-    assert all(ln.startswith("[Board]") for ln in board_logs)
-
-
 def test_worktree_manager_sub_worktree_merge_conflict_and_cleanup(tmp_path: Path):
     """验证子 Worktree 创建、合入、冲突保留与清理"""
     from app.worktree.manager import WorktreeManager
@@ -540,89 +518,6 @@ def test_planner_adaptive_topology_single_vs_parallel():
     assert high_out["execution_mode"] == "parallel"
     assert len(high_out["subtasks"]) == 4
     assert "run_a" in high_out["shared_contract"]
-
-
-def test_army_node_parallel_workers_communicate_and_merge(tmp_path: Path):
-    """端到端验证 Level 4 并行军团：Planner -> Army(2 Workers + 公告板通信 + 子Worktree合入) -> TestRunner -> Reviewer"""
-    from app.agents.coder.context.token_manager import TokenTracker
-    from app.agents.coder.graph import build_coder_graph
-    from app.agents.coder.sandbox_backend import WorktreeSandboxBackend
-    from app.worktree.manager import WorktreeManager
-
-    wt = tmp_path / "main_wt"
-    _init_git_repo(wt, {
-        "test_suite.py": "def test_both():\n    import feat_a, feat_b\n    assert feat_a.A == 1 and feat_b.B == 2\n",
-    })
-    logs: list[str] = []
-
-    class _GraphLLM:
-        def invoke(self, msgs, **kwargs):
-            sys_content = str(msgs[0].content)
-            if "技术方案规划" in sys_content or "execution_mode" in sys_content:
-                return AIMessage(content=json.dumps({
-                    "difficulty_score": 4,
-                    "execution_mode": "parallel",
-                    "plan_summary": "并行开发 feat_a 与 feat_b",
-                    "shared_contract": "feat_a.A = 1, feat_b.B = 2",
-                    "subtasks": [
-                        {"id": "w1", "title": "开发 feat_a", "target_files": ["feat_a.py"], "goal": "创建 feat_a.py"},
-                        {"id": "w2", "title": "开发 feat_b", "target_files": ["feat_b.py"], "goal": "创建 feat_b.py"},
-                    ],
-                }, ensure_ascii=False))
-            return AIMessage(content='{"passed": true, "report": "PASS: 并行合入且单测通过"}')
-
-    def _worker_factory(model=None, tools=None, system_prompt=None, backend=None):
-        tool_map = {t.name: t for t in (tools or [])}
-
-        class _WorkerAgent:
-            def stream(self, inp, config=None, stream_mode="updates"):
-                prompt_text = str(inp["messages"][0].content)
-                if "w1" in prompt_text:
-                    (Path(backend.worktree_root) / "feat_a.py").write_text("A = 1\n", encoding="utf-8")
-                    if "post_board_message" in tool_map:
-                        tool_map["post_board_message"].invoke({"topic": "api", "content": "feat_a.A 已就绪"})
-                    if "declare_verification_commands" in tool_map:
-                        tool_map["declare_verification_commands"].invoke({"commands": ["pytest test_suite.py -q"]})
-                    yield {"agent": {"messages": [AIMessage(content="w1 完成 feat_a.py")]}}
-                else:
-                    if "read_board_messages" in tool_map:
-                        tool_map["read_board_messages"].invoke({"since_seq": 0})
-                    (Path(backend.worktree_root) / "feat_b.py").write_text("B = 2\n", encoding="utf-8")
-                    yield {"agent": {"messages": [AIMessage(content="w2 完成 feat_b.py")]}}
-
-        return _WorkerAgent()
-
-    mgr = WorktreeManager(base_dir=tmp_path)
-    graph = build_coder_graph(
-        llm=_GraphLLM(),
-        backend=WorktreeSandboxBackend(wt),
-        token_tracker=TokenTracker(),
-        log_cb=logs.append,
-        agent_factory=_worker_factory,
-        worktree_manager=mgr,
-    )
-    import time
-    final_state = graph.invoke({
-        "worktree_path": str(wt),
-        "task_markdown": "## 1. 需求\n并行新增 feat_a 与 feat_b\n## 3. 测试\n```bash\npytest test_suite.py -q\n```\n",
-        "evaluation_result": {},
-        "human_guidance": "",
-        "start_time": time.time(),
-        "max_duration_seconds": 120,
-        "loop_count": 0,
-        "stagnant_rounds": 0,
-        "logs": [],
-    })
-
-    assert final_state["status"] == CoderStatus.SUCCESS.value, (final_state.get("summary"), final_state.get("error_message"), logs)
-    assert "feat_a.py" in final_state.get("diff_patch", "")
-    assert "feat_b.py" in final_state.get("diff_patch", "")
-    assert "pytest test_suite.py -q" in (final_state.get("declared_test_commands") or [])
-    assert (wt / "feat_a.py").exists() and (wt / "feat_b.py").exists()
-    assert not (tmp_path / "main_wt__w1").exists()
-    assert not (tmp_path / "main_wt__w2").exists()
-    assert any("[Board]" in ln for ln in logs)
-    assert any("[Army]" in ln for ln in logs)
 
 
 def test_coder_node_warns_once_before_hard_stopping_repeated_execute_probe(tmp_path: Path):
@@ -979,3 +874,342 @@ def test_reviewer_checklist_false_overrides_passed_and_test_runner_strips_true_m
     )
     assert out["review_passed"] is False
     assert "金标准对账" in out["review_report"]
+
+
+def test_coder_node_preserves_continuous_messages_across_rounds(tmp_path: Path):
+    """验证跨轮重启 Coder 时保留前序对话与工具输出上下文，且自动补齐未闭环 tool_calls"""
+    from langchain_core.messages import ToolMessage
+    from app.agents.coder.context.token_manager import TokenTracker
+    from app.agents.coder.nodes.coder_node import coder_node
+    from app.agents.coder.sandbox_backend import WorktreeSandboxBackend
+
+    wt = tmp_path / "cont_wt"
+    _init_git_repo(wt, {"calc.py": "def add(a, b):\n    return a - b\n"})
+    round_inputs: list[list[Any]] = []
+
+    def _round_factory(model=None, tools=None, system_prompt=None, backend=None):
+        class _ContAgent:
+            def stream(self, inp, config=None, stream_mode="updates"):
+                msgs = list(inp.get("messages") or [])
+                round_inputs.append(msgs)
+                if len(round_inputs) == 1:
+                    yield {"agent": {"messages": [AIMessage(content="", tool_calls=[{"name": "read_file", "args": {"file_path": "calc.py"}, "id": "r1"}])]}}
+                    yield {"tools": {"messages": [ToolMessage(content="def add(a, b): return a - b", tool_call_id="r1", name="read_file")]}}
+                    yield {"agent": {"messages": [AIMessage(content="", tool_calls=[{"name": "execute", "args": {"command": "pytest"}, "id": "dangling_1"}])]}}
+                else:
+                    backend.edit("calc.py", "return a - b", "return a + b")
+                    yield {"agent": {"messages": [AIMessage(content="第 2 轮直接修改完成")]}}
+
+        return _ContAgent()
+
+    tracker = TokenTracker()
+    backend = WorktreeSandboxBackend(wt)
+    out1 = coder_node(
+        state={"worktree_path": str(wt), "task_markdown": "# 修复 add", "repo_context": "", "loop_count": 0},
+        llm=object(),
+        backend=backend,
+        token_tracker=tracker,
+        agent_factory=_round_factory,
+    )
+    assert out1["coder_messages"]
+    # 未闭环的 dangling_1 应已自动补齐 ToolMessage
+    assert any(isinstance(m, ToolMessage) and m.tool_call_id == "dangling_1" for m in out1["coder_messages"])
+
+    out2 = coder_node(
+        state={
+            "worktree_path": str(wt),
+            "task_markdown": "# 修复 add",
+            "repo_context": "",
+            "loop_count": 1,
+            "coder_messages": out1["coder_messages"],
+            "test_passed": False,
+            "test_output": "AssertionError: 2 != 5",
+        },
+        llm=object(),
+        backend=backend,
+        token_tracker=tracker,
+        agent_factory=_round_factory,
+    )
+    assert len(round_inputs) == 2
+    assert any("def add(a, b): return a - b" in str(getattr(m, "content", "")) for m in round_inputs[1])
+    assert any("AssertionError: 2 != 5" in str(getattr(m, "content", "")) for m in round_inputs[1])
+    assert "calc.py" in out2["changed_files"]
+
+
+def test_coder_node_persists_verified_tools_memory_across_rounds(tmp_path: Path):
+    """验证第 1 轮成功执行的环境/工具命令被确定性记录进 verified_tools_memory，并在第 2 轮置顶透传"""
+    from langchain_core.messages import ToolMessage
+    from app.agents.coder.context.compactor import compact_working_memory
+    from app.agents.coder.context.token_manager import TokenTracker
+    from app.agents.coder.nodes.coder_node import coder_node
+    from app.agents.coder.sandbox_backend import WorktreeSandboxBackend
+
+    wt = tmp_path / "env_mem_wt"
+    _init_git_repo(wt, {"calc.py": "def add(a, b):\n    return a - b\n"})
+    round_inputs: list[list[Any]] = []
+
+    def _env_factory(model=None, tools=None, system_prompt=None, backend=None):
+        class _EnvAgent:
+            def stream(self, inp, config=None, stream_mode="updates"):
+                msgs = list(inp.get("messages") or [])
+                round_inputs.append(msgs)
+                if len(round_inputs) == 1:
+                    yield {"agent": {"messages": [AIMessage(content="", tool_calls=[
+                        {"name": "execute", "args": {"command": "docker run --rm img cargo test"}, "id": "ok_1"},
+                        {"name": "execute", "args": {"command": "bad_cmd --fail"}, "id": "fail_1"},
+                    ])]}}
+                    yield {"tools": {"messages": [
+                        ToolMessage(content="46 passed", tool_call_id="ok_1", name="execute"),
+                        ToolMessage(content="[Command failed with exit code 127]", tool_call_id="fail_1", name="execute"),
+                    ]}}
+                else:
+                    backend.edit("calc.py", "return a - b", "return a + b")
+                    yield {"agent": {"messages": [AIMessage(content="ok")]}}
+
+        return _EnvAgent()
+
+    tracker = TokenTracker()
+    backend = WorktreeSandboxBackend(wt)
+    out1 = coder_node(
+        state={"worktree_path": str(wt), "task_markdown": "# T", "repo_context": "", "loop_count": 0},
+        llm=object(),
+        backend=backend,
+        token_tracker=tracker,
+        agent_factory=_env_factory,
+    )
+    assert out1["verified_tools_memory"] == ["docker run --rm img cargo test"]
+
+    out2 = coder_node(
+        state={
+            "worktree_path": str(wt),
+            "task_markdown": "# T",
+            "repo_context": "",
+            "loop_count": 1,
+            "coder_messages": out1["coder_messages"],
+            "verified_tools_memory": out1["verified_tools_memory"],
+            "test_passed": False,
+            "test_output": "err",
+        },
+        llm=object(),
+        backend=backend,
+        token_tracker=tracker,
+        agent_factory=_env_factory,
+    )
+    assert any("docker run --rm img cargo test" in str(getattr(m, "content", "")) for m in round_inputs[1])
+    assert "calc.py" in out2["changed_files"]
+
+    # 5 段式确定性兜底摘要也包含第 5 段环境工具账本
+    mem = compact_working_memory(None, [], verified_tools=out1["verified_tools_memory"])
+    assert "⑤ 已验证可用环境、工具链与有效命令" in mem
+    assert "docker run --rm img cargo test" in mem
+
+
+def test_snapshot_persists_loads_clears_verified_tools_and_legacy_compat(tmp_path: Path, monkeypatch):
+    """验证 verified_tools_memory 在无 diff/memory 时也能独立落盘/读取/清理，且兼容无该字段的旧 .meta.json"""
+    from app.agents.coder.snapshot import (
+        _meta_path,
+        clear_snapshot,
+        load_snapshot_memory,
+        load_snapshot_tools,
+        save_snapshot,
+    )
+    from app.core.config import settings
+
+    wt = _init_git_repo(
+        tmp_path / "repo",
+        {"calc.py": "def add(a, b):\n    return a - b\n"},
+    )
+    snap_root = tmp_path / "wt-snap"
+    monkeypatch.setattr(settings, "WORKTREE_BASE_DIR", str(snap_root))
+
+    # 1. 无 diff、无 compacted_memory，仅 verified_tools_memory 非空时也能保存与恢复（并清洗去重）
+    assert save_snapshot(
+        "tools-only-1",
+        wt,
+        compacted_memory="",
+        verified_tools_memory=["  uv run pytest -q ", "cargo test", "uv run pytest -q", ""],
+    ) is True
+    assert load_snapshot_tools("tools-only-1") == ["uv run pytest -q", "cargo test"]
+    assert load_snapshot_memory("tools-only-1") == ""
+
+    clear_snapshot("tools-only-1")
+    assert load_snapshot_tools("tools-only-1") == []
+
+    # 2. 向后兼容：旧版 .meta.json 缺少 verified_tools_memory 字段时返回空列表
+    _meta_path("legacy-1").write_text(
+        json.dumps({"task_id": "legacy-1", "changed_files": ["calc.py"], "compacted_memory": "old mem"}),
+        encoding="utf-8",
+    )
+    assert load_snapshot_memory("legacy-1") == "old mem"
+    assert load_snapshot_tools("legacy-1") == []
+
+
+def test_runner_and_graph_restore_and_passthrough_verified_tools_memory(tmp_path: Path):
+    """验证 DeepAgentsLangGraphRunner 注入 verified_tools_memory 并由 _finalize_node 透传到 CoderResult"""
+    from app.agents.coder.runner import DeepAgentsLangGraphRunner
+
+    wt = tmp_path / "repo-runner"
+    _init_git_repo(
+        wt,
+        {
+            "calc.py": "def add(a, b):\n    return a - b\n",
+            "test_calc.py": "from calc import add\n\ndef test_add():\n    assert add(2, 3) == 5\n",
+        },
+    )
+    seen_prompts: list[str] = []
+
+    class _RunnerLLM:
+        def __init__(self):
+            self.step = 0
+
+        def invoke(self, messages, **kwargs):
+            self.step += 1
+            if self.step == 1:
+                return AIMessage(content=json.dumps({"complexity": "simple", "needs_human": False}))
+            return AIMessage(content=json.dumps({"passed": True, "report": "PASS"}))
+
+    def _agent_factory(model=None, tools=None, system_prompt=None, backend=None):
+        class _A:
+            def invoke(self, inp, config=None):
+                for m in inp.get("messages", []):
+                    seen_prompts.append(str(getattr(m, "content", "")))
+                backend.edit("calc.py", "return a - b", "return a + b")
+                return {
+                    "messages": [
+                        AIMessage(
+                            content="fixed",
+                            usage_metadata={"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+                        )
+                    ]
+                }
+
+        return _A()
+
+    runner = DeepAgentsLangGraphRunner(llm=_RunnerLLM(), agent_factory=_agent_factory)
+    result = runner.run(
+        wt,
+        "# 修复 add\n## 3. 测试运行与验证路径\n```bash\npytest -q\n```\n",
+        verified_tools_memory=["docker run --rm img pytest -q"],
+    )
+    assert result.status == CoderStatus.SUCCESS
+    assert "docker run --rm img pytest -q" in result.verified_tools_memory
+    assert any("docker run --rm img pytest -q" in p for p in seen_prompts)
+
+
+def test_planner_prompt_guides_generic_three_stage_plan():
+    """验证 PLANNER_SYSTEM_PROMPT 包含 100% 通用的三段式阶段规划引导"""
+    from app.agents.coder.prompts import PLANNER_SYSTEM_PROMPT
+
+    assert "stage_plan" in PLANNER_SYSTEM_PROMPT
+    assert "verification_checklist" in PLANNER_SYSTEM_PROMPT
+    assert "只读调用链核查" in PLANNER_SYSTEM_PROMPT
+    assert "真实输入样例抽查" in PLANNER_SYSTEM_PROMPT
+    assert "/tmp/" in PLANNER_SYSTEM_PROMPT
+    assert "局部单元测试" in PLANNER_SYSTEM_PROMPT
+    assert "全量构建" in PLANNER_SYSTEM_PROMPT
+    assert "对账" in PLANNER_SYSTEM_PROMPT
+
+
+def test_planner_stage_plan_and_checklist_parsing_and_defaults():
+    """验证 Planner 对 stage_plan 与 verification_checklist 的多格式解析、默认值及预算兼容逻辑"""
+    from app.agents.coder.context.token_manager import TokenTracker
+    from app.agents.coder.nodes.planner import planner_node
+
+    # 1. 未显式返回 stage_plan 时：低难度(<=2)与中高难度(>=3)均给出通用三段式默认阶段，且保持 recursion_limit 不变
+    out_low = planner_node(
+        {"task_markdown": "# 小改", "repo_context": ""},
+        llm=_ScriptedLLM([json.dumps({"difficulty_score": 2, "needs_human": False, "plan_summary": "small"})]),
+        token_tracker=TokenTracker(),
+    )
+    assert out_low["recursion_limit"] == 120
+    assert out_low["max_duration_seconds"] == 3600
+    assert len(out_low["stage_plan"]) == 3
+    assert out_low["verification_checklist"] == []
+
+    out_high = planner_node(
+        {"task_markdown": "# 外部数据与基准对账", "repo_context": ""},
+        llm=_ScriptedLLM([json.dumps({"difficulty_score": 4, "needs_human": False, "plan_summary": "complex"})]),
+        token_tracker=TokenTracker(),
+    )
+    assert out_high["recursion_limit"] == 220
+    assert out_high["max_duration_seconds"] == 7200
+    assert len(out_high["stage_plan"]) == 3
+    assert "/tmp/" in out_high["stage_plan"][0]
+    assert "局部单元测试" in out_high["stage_plan"][1]
+    assert "全量构建" in out_high["stage_plan"][2]
+
+    # 2. 兼容 dict 列表、换行字符串、去重及上限截断
+    payload = json.dumps({
+        "difficulty_score": 3,
+        "needs_human": False,
+        "stage_plan": [
+            {"stage": "阶段 1", "goal": "只读核查与样例抽查"},
+            {"stage": "阶段 1", "goal": "只读核查与样例抽查"},  # 重复项应去重
+            "阶段 2：正式代码实现与局部单测",
+            "阶段 3：全量构建与多样本对账",
+            "阶段 4",
+            "阶段 5",
+            "阶段 6",
+            "阶段 7（应被截断）",
+        ],
+        "verification_checklist": "- 局部单测 pytest -q\n- 全量构建与基准对账\n- 局部单测 pytest -q",
+        "plan_summary": "三段式推进",
+    }, ensure_ascii=False)
+    out_parsed = planner_node(
+        {"task_markdown": "# 复杂解析任务", "repo_context": ""},
+        llm=_ScriptedLLM([payload]),
+        token_tracker=TokenTracker(),
+    )
+    assert out_parsed["recursion_limit"] == 160
+    assert len(out_parsed["stage_plan"]) == 6
+    assert out_parsed["stage_plan"][0] == "阶段 1：只读核查与样例抽查"
+    assert out_parsed["verification_checklist"] == ["局部单测 pytest -q", "全量构建与基准对账"]
+
+    # 3. needs_human=True 时不强行填充默认 stage_plan
+    out_human = planner_node(
+        {"task_markdown": "# 模糊需求", "repo_context": ""},
+        llm=_ScriptedLLM([json.dumps({"difficulty_score": 3, "needs_human": True, "escalation_reason": "缺少目标"})]),
+        token_tracker=TokenTracker(),
+    )
+    assert out_human["status"] == CoderStatus.NEEDS_HUMAN.value
+    assert out_human["stage_plan"] == []
+
+
+def test_planner_downgrades_parallel_when_target_files_overlap_or_empty():
+    """验证 Planner 仅在子任务 target_files 非空且互不重叠时才启用 parallel，否则自动降级为 single"""
+    from app.agents.coder.context.token_manager import TokenTracker
+    from app.agents.coder.nodes.planner import planner_node
+
+    overlap_payload = json.dumps({
+        "difficulty_score": 4,
+        "execution_mode": "parallel",
+        "needs_human": False,
+        "subtasks": [
+            {"id": "w1", "title": "模块A", "goal": "改A", "target_files": ["src/core.py", "src/a.py"]},
+            {"id": "w2", "title": "模块B", "goal": "改B", "target_files": ["./src/core.py", "src/b.py"]},
+        ],
+    })
+    out_overlap = planner_node(
+        {"task_markdown": "# 耦合改造", "repo_context": ""},
+        llm=_ScriptedLLM([overlap_payload]),
+        token_tracker=TokenTracker(),
+    )
+    assert out_overlap["execution_mode"] == "single"
+    assert out_overlap["subtasks"] == []
+
+    disjoint_payload = json.dumps({
+        "difficulty_score": 4,
+        "execution_mode": "parallel",
+        "needs_human": False,
+        "subtasks": [
+            {"id": "w1", "title": "前端", "goal": "改前端", "target_files": ["web/a.js"]},
+            {"id": "w2", "title": "后端", "goal": "改后端", "target_files": ["api/b.py"]},
+        ],
+    })
+    out_disjoint = planner_node(
+        {"task_markdown": "# 独立模块", "repo_context": ""},
+        llm=_ScriptedLLM([disjoint_payload]),
+        token_tracker=TokenTracker(),
+    )
+    assert out_disjoint["execution_mode"] == "parallel"
+    assert len(out_disjoint["subtasks"]) == 2

@@ -14,7 +14,7 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import tool
 from langgraph.errors import GraphRecursionError
 
-from app.agents.coder.context.compactor import compact_messages, compact_working_memory, needs_compaction
+from app.agents.coder.context.compactor import compact_messages, compact_working_memory, needs_compaction, prune_old_tool_outputs
 from app.agents.coder.context.token_manager import TokenTracker
 from app.agents.coder.prompts import build_coder_system_prompt
 from app.agents.coder.sandbox_backend import WorktreeSandboxBackend
@@ -239,6 +239,68 @@ def _compute_eval_metrics(out_messages: list[Any], declared_cmds: list[str]) -> 
     return metrics, sorted(read_counts.keys())
 
 
+def _extract_verified_env_commands(
+    out_messages: list[Any],
+    existing: list[str] | None = None,
+    limit: int = 12,
+) -> list[str]:
+    """确定性提取所有已成功执行 (exit_code=0) 的环境/工具/构建命令，跨轮永久置顶不丢失"""
+    verified = [str(c).strip() for c in (existing or []) if str(c).strip()]
+    cmd_by_id: dict[str, str] = {}
+    for m in out_messages:
+        m_type = getattr(m, "type", "")
+        if m_type == "ai":
+            for tc in (getattr(m, "tool_calls", None) or []):
+                if tc.get("name") == "execute" and tc.get("id"):
+                    cmd = str((tc.get("args") or {}).get("command") or "").strip()
+                    if cmd:
+                        cmd_by_id[str(tc["id"])] = cmd
+        elif m_type == "tool" and getattr(m, "name", "") == "execute":
+            tc_id = str(getattr(m, "tool_call_id", "") or "")
+            cmd = cmd_by_id.get(tc_id, "")
+            if not cmd:
+                continue
+            content = str(getattr(m, "content", "") or "")
+            status = getattr(m, "status", None)
+            failed = (
+                status == "error"
+                or content.startswith(("Error:", "沙箱安全拦截:", "[TIMEOUT]", "[IDLE TIMEOUT]"))
+                or "[Command failed with exit code " in content
+                or ("exit_code=" in content and "exit_code=0" not in content)
+            )
+            if not failed:
+                short_cmd = cmd.replace("\n", " ")[:240]
+                if short_cmd and short_cmd not in verified:
+                    verified.append(short_cmd)
+    return verified[-limit:]
+
+
+def _close_dangling_tool_calls(messages: list[Any], notice: str) -> tuple[list[Any], bool]:
+    """确保末尾 AIMessage 的未闭环 tool_calls 均补齐 ToolMessage，满足 OpenAI/vLLM 协议"""
+    if not messages:
+        return messages, False
+    answered_ids = {
+        getattr(m, "tool_call_id", None)
+        for m in messages
+        if getattr(m, "type", "") == "tool"
+    }
+    last_msg = messages[-1]
+    last_tcalls = getattr(last_msg, "tool_calls", None) or []
+    injected = False
+    for tc in last_tcalls:
+        tc_id = tc.get("id")
+        if tc_id and tc_id not in answered_ids:
+            messages.append(
+                ToolMessage(
+                    content=notice,
+                    tool_call_id=tc_id,
+                    name=str(tc.get("name") or "execute"),
+                )
+            )
+            injected = True
+    return messages, injected
+
+
 def coder_node(
     state: CoderGraphState,
     llm: Any,
@@ -284,33 +346,49 @@ def coder_node(
     )
     deep_agent = factory(**factory_kwargs)
 
-    instruction_parts = [
-        f"## 需求任务书 (Task.md)\n{state['task_markdown']}",
-        f"## 仓库目录概览\n{state.get('repo_context', '')}",
-    ]
-    if state.get("human_guidance"):
-        instruction_parts.append(f"## 人工补充说明\n{state['human_guidance']}")
-    if state.get("stage_plan"):
-        plan_lines = "\n".join(f"- {s}" for s in (state.get("stage_plan") or []))
-        instruction_parts.append(f"## 分阶段执行路标\n{plan_lines}")
-    if state.get("verification_checklist"):
-        chk_lines = "\n".join(f"- {c}" for c in (state.get("verification_checklist") or []))
-        instruction_parts.append(f"## 必过验证清单（声明完成前必须逐项跑通）\n{chk_lines}")
-    if state.get("compacted_memory"):
-        instruction_parts.append(f"## 历史工作记忆摘要\n{state['compacted_memory']}")
-    if state.get("test_output") and not state.get("test_passed", False):
-        instruction_parts.append(f"## 上一轮测试失败输出\n{state['test_output'][-3000:]}")
-    if state.get("review_report") and state.get("loop_count", 0) > 0:
-        instruction_parts.append(f"## 上一轮 Code Review 意见\n{state['review_report']}")
-    if state.get("pivot_hint"):
-        instruction_parts.append(f"## 强制换思路策略 (Strategy Pivot)\n{state['pivot_hint']}")
-    if state.get("army_merge_conflicts"):
-        conflicts_str = "\n".join(f"- {c}" for c in (state.get("army_merge_conflicts") or []))
-        instruction_parts.append(
-            f"## 并行军团合并冲突待解决\n以下文件在合入并行子分支时产生冲突，请优先查看并解决冲突标记，再完成验证：\n{conflicts_str}"
-        )
-
-    input_messages = [HumanMessage(content="\n\n".join(instruction_parts))]
+    prev_messages = list(state.get("coder_messages") or [])
+    prev_verified_tools = list(state.get("verified_tools_memory") or [])
+    verified_tools_block = (
+        "### 已验证可用环境与有效命令（直接复用，无需重复探测）\n"
+        + "\n".join(f"- `{c}`" for c in prev_verified_tools)
+        if prev_verified_tools
+        else ""
+    )
+    if prev_messages:
+        feedback_parts: list[str] = [f"## 进入第 {loop_idx} 轮继续修复（沿用前序已读文件与代码上下文，无需重复 read_file）"]
+        if verified_tools_block:
+            feedback_parts.append(verified_tools_block)
+        if state.get("test_output") and not state.get("test_passed", False):
+            feedback_parts.append(f"### 本轮沙箱测试失败输出\n{state['test_output'][-3000:]}")
+        if state.get("review_report") and state.get("loop_count", 0) > 0:
+            feedback_parts.append(f"### 本轮 Code Review 打回意见\n{state['review_report']}")
+        if state.get("pivot_hint"):
+            feedback_parts.append(f"### 策略调整建议\n{state['pivot_hint']}")
+        input_messages = prev_messages + [HumanMessage(content="\n\n".join(feedback_parts))]
+    else:
+        instruction_parts = [
+            f"## 需求任务书 (Task.md)\n{state['task_markdown']}",
+            f"## 仓库目录概览\n{state.get('repo_context', '')}",
+        ]
+        if state.get("human_guidance"):
+            instruction_parts.append(f"## 人工补充说明\n{state['human_guidance']}")
+        if state.get("stage_plan"):
+            plan_lines = "\n".join(f"- {s}" for s in (state.get("stage_plan") or []))
+            instruction_parts.append(f"## 分阶段执行路标\n{plan_lines}")
+        if state.get("verification_checklist"):
+            chk_lines = "\n".join(f"- {c}" for c in (state.get("verification_checklist") or []))
+            instruction_parts.append(f"## 必过验证清单（声明完成前必须逐项跑通）\n{chk_lines}")
+        if state.get("compacted_memory"):
+            instruction_parts.append(f"## 历史工作记忆摘要\n{state['compacted_memory']}")
+        if verified_tools_block:
+            instruction_parts.append(verified_tools_block)
+        if state.get("test_output") and not state.get("test_passed", False):
+            instruction_parts.append(f"## 上一轮测试失败输出\n{state['test_output'][-3000:]}")
+        if state.get("review_report") and state.get("loop_count", 0) > 0:
+            instruction_parts.append(f"## 上一轮 Code Review 意见\n{state['review_report']}")
+        if state.get("pivot_hint"):
+            instruction_parts.append(f"## 强制换思路策略 (Strategy Pivot)\n{state['pivot_hint']}")
+        input_messages = [HumanMessage(content="\n\n".join(instruction_parts))]
     compacted_memory = state.get("compacted_memory", "")
     if needs_compaction(input_messages):
         input_messages, new_summary = compact_messages(
@@ -423,25 +501,7 @@ def coder_node(
                 if log_cb:
                     log_cb(warn_log)
 
-                answered_ids = {
-                    getattr(m, "tool_call_id", None)
-                    for m in out_messages
-                    if getattr(m, "type", "") == "tool"
-                }
-                last_msg = out_messages[-1] if out_messages else None
-                last_tcalls = getattr(last_msg, "tool_calls", None) or []
-                injected_tool_msg = False
-                for tc in last_tcalls:
-                    tc_id = tc.get("id")
-                    if tc_id and tc_id not in answered_ids:
-                        out_messages.append(
-                            ToolMessage(
-                                content=warn_notice,
-                                tool_call_id=tc_id,
-                                name=str(tc.get("name") or "execute"),
-                            )
-                        )
-                        injected_tool_msg = True
+                out_messages, injected_tool_msg = _close_dangling_tool_calls(out_messages, warn_notice)
                 if not injected_tool_msg:
                     out_messages.append(HumanMessage(content=warn_notice))
 
@@ -504,6 +564,8 @@ def coder_node(
 
     eval_metrics, read_files = _compute_eval_metrics(out_messages, declared_cmds)
 
+    verified_tools = _extract_verified_env_commands(out_messages, existing=prev_verified_tools)
+
     # 每轮未触发全量压缩但产生过有效工具交互时，也调用 LLM 提炼结构化工作记忆摘要，防止下一轮重头探索
     if not did_full_compact and out_messages:
         distilled = ""
@@ -514,6 +576,7 @@ def coder_node(
                     out_messages,
                     diff_patch=diff_patch,
                     last_test_output=state.get("test_output", ""),
+                    verified_tools=verified_tools,
                 )
             except Exception:
                 distilled = ""
@@ -558,12 +621,20 @@ def coder_node(
     if log_cb:
         log_cb(msg_done)
 
+    merged_history, _ = _close_dangling_tool_calls(
+        list(input_messages) + list(out_messages),
+        "本轮执行已收口，请根据下一轮测试或审查反馈继续修改。",
+    )
+    next_coder_messages = prune_old_tool_outputs(merged_history, keep_recent=12, max_lines=100)
+
     return {
         "diff_patch": diff_patch,
         "changed_files": changed_files,
         "coder_summary": coder_summary,
         "declared_test_commands": declared_cmds,
         "compacted_memory": compacted_memory,
+        "verified_tools_memory": verified_tools,
+        "coder_messages": next_coder_messages,
         "eval_metrics": eval_metrics,
         "logs": logs,
         "token_usage": token_tracker.to_dict(),

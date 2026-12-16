@@ -5,9 +5,15 @@ from __future__ import annotations
 
 from typing import Any
 
+from langchain_core.language_models import BaseChatModel
 from langchain_openai import ChatOpenAI
 
 from app.core.config import settings
+
+
+def _is_anthropic_base_url(url: str) -> bool:
+    normalized = (url or "").strip().rstrip("/").lower()
+    return normalized.endswith("/anthropic") or "api.anthropic.com" in normalized
 
 
 def create_chat_llm(
@@ -18,15 +24,16 @@ def create_chat_llm(
     timeout: int | float | None = None,
     streaming: bool | None = None,
     frequency_penalty: float | None = None,
+    reasoning_effort: str | None = None,
     max_retries: int | None = None,
     enable_thinking: bool | None = None,
     extra_body: dict[str, Any] | None = None,
     thinking_mode: bool = False,
     api_key: str | None = None,
     base_url: str | None = None,
-) -> ChatOpenAI:
+) -> BaseChatModel:
     """
-    统一装配 ChatOpenAI 实例；默认仅传标准 OpenAI 参数，显式配置时才透传 extra_body。
+    统一大模型工厂函数：自动根据 LLM_BASE_URL 识别 OpenAI 兼容或 Anthropic 兼容协议。
     thinking_mode=True 时优先读取 LLM_THINKING_* 思考档配置，否则走默认非思考档。
     """
     effective_streaming = streaming if streaming is not None else settings.LLM_STREAMING
@@ -37,15 +44,36 @@ def create_chat_llm(
     else:
         effective_temp = settings.LLM_TEMPERATURE
 
+    effective_api_key = api_key if api_key is not None else settings.LLM_API_KEY
+    effective_base_url = base_url if base_url is not None else settings.LLM_BASE_URL
+    effective_model = model if model is not None else settings.LLM_MODEL
+    effective_max_tokens = max_tokens if max_tokens is not None else settings.LLM_MAX_TOKENS
+    effective_timeout = timeout if timeout is not None else settings.LLM_TIMEOUT
+    effective_retries = max_retries if max_retries is not None else settings.LLM_MAX_RETRIES
+
+    if _is_anthropic_base_url(effective_base_url):
+        from langchain_anthropic import ChatAnthropic
+
+        return ChatAnthropic(
+            model=effective_model,
+            anthropic_api_key=effective_api_key,
+            anthropic_api_url=effective_base_url,
+            temperature=effective_temp,
+            max_tokens=effective_max_tokens,
+            default_request_timeout=effective_timeout,
+            streaming=effective_streaming,
+            max_retries=effective_retries,
+        )
+
     kwargs: dict[str, Any] = {
-        "api_key": api_key if api_key is not None else settings.LLM_API_KEY,
-        "base_url": base_url if base_url is not None else settings.LLM_BASE_URL,
-        "model": model if model is not None else settings.LLM_MODEL,
+        "api_key": effective_api_key,
+        "base_url": effective_base_url,
+        "model": effective_model,
         "temperature": effective_temp,
-        "max_tokens": max_tokens if max_tokens is not None else settings.LLM_MAX_TOKENS,
-        "timeout": timeout if timeout is not None else settings.LLM_TIMEOUT,
+        "max_tokens": effective_max_tokens,
+        "timeout": effective_timeout,
         "streaming": effective_streaming,
-        "max_retries": max_retries if max_retries is not None else settings.LLM_MAX_RETRIES,
+        "max_retries": effective_retries,
     }
     if effective_streaming:
         kwargs["stream_usage"] = True
@@ -53,6 +81,11 @@ def create_chat_llm(
     freq_penalty = frequency_penalty if frequency_penalty is not None else settings.LLM_FREQUENCY_PENALTY
     if freq_penalty is not None:
         kwargs["frequency_penalty"] = freq_penalty
+
+    effort = (reasoning_effort if reasoning_effort is not None else settings.LLM_REASONING_EFFORT) or ""
+    effort = effort.strip()
+    if effort:
+        kwargs["reasoning_effort"] = effort
 
     base_extra = (
         settings.LLM_THINKING_EXTRA_BODY

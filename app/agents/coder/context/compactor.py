@@ -82,13 +82,15 @@ def compact_working_memory(
     old_messages: Sequence[Any],
     diff_patch: str = "",
     last_test_output: str = "",
+    verified_tools: Sequence[str] = (),
 ) -> str:
     """
-    第二步压缩：调用 LLM 生成固定 4 段结构化工作记忆摘要：
+    第二步压缩：调用 LLM 生成固定 5 段结构化工作记忆摘要：
     ① 已确认目录与文件
     ② 已改符号与最新 git diff 摘要
     ③ 已跑测试与失败根因
     ④ 禁止重踩的坑
+    ⑤ 已验证可用环境、工具链与有效命令
     """
     history_lines = []
     for msg in old_messages:
@@ -97,13 +99,16 @@ def compact_working_memory(
         if content:
             history_lines.append(f"[{role}] {content[:800]}")
     history_text = "\n".join(history_lines)[-12000:]
+    verified_block = "\n".join(f"- `{c}`" for c in (verified_tools or [])) or "（暂无）"
 
     prompt = (
-        "请将以下研发智能体的历史执行上下文压缩为高信噪比工作记忆摘要，严格按以下 4 个标题输出（中文，简洁精确）：\n"
+        "请将以下研发智能体的历史执行上下文压缩为高信噪比工作记忆摘要，严格按以下 5 个标题输出（中文，简洁精确）：\n"
         "① 已确认目录与文件\n"
         "② 已改符号与最新 git diff 摘要\n"
         "③ 已跑测试与失败根因\n"
-        "④ 禁止重踩的坑\n\n"
+        "④ 禁止重踩的坑\n"
+        "⑤ 已验证可用环境、工具链与有效命令\n\n"
+        f"### 已验证可用命令参考\n{verified_block}\n\n"
         f"### 最新 git diff（截断）\n{(diff_patch or '无')[:3000]}\n\n"
         f"### 最近测试输出（截断）\n{(last_test_output or '无')[:2000]}\n\n"
         f"### 历史对话摘录\n{history_text}"
@@ -123,7 +128,8 @@ def compact_working_memory(
         "① 已确认目录与文件\n- （由系统压缩：请结合当前工作区重新确认关键文件）\n\n"
         f"② 已改符号与最新 git diff 摘要\n{(diff_patch or '暂无代码变更')[:1500]}\n\n"
         f"③ 已跑测试与失败根因\n{(last_test_output or '暂无测试记录')[:1000]}\n\n"
-        "④ 禁止重踩的坑\n- 禁止重复已失败的修改路径，必须先验证再提交。"
+        "④ 禁止重踩的坑\n- 禁止重复已失败的修改路径，必须先验证再提交。\n\n"
+        f"⑤ 已验证可用环境、工具链与有效命令\n{verified_block}"
     )
 
 

@@ -22,6 +22,7 @@ from app.agents.coder.snapshot import (
     clear_snapshot,
     load_snapshot,
     load_snapshot_memory,
+    load_snapshot_tools,
     save_snapshot,
 )
 from app.core.config import settings
@@ -284,10 +285,12 @@ class PipelineDispatcher:
                 branch_name=target_branch,
             )
 
-            # 断点续跑：若存在上次中断前保存的 Worktree 补丁快照或跨轮记忆，则在新建 Worktree 内自动还原
+            # 断点续跑：若存在上次中断前保存的 Worktree 补丁快照、跨轮记忆或已验证工具链，则在新建 Worktree 内自动还原
             saved_memory = ""
+            saved_verified_tools: list[str] = []
             try:
                 saved_memory = load_snapshot_memory(task_id)
+                saved_verified_tools = load_snapshot_tools(task_id)
                 saved_patch = load_snapshot(task_id)
                 if saved_patch.strip():
                     restored, restore_msg = apply_snapshot(task_id, wt_path)
@@ -297,6 +300,7 @@ class PipelineDispatcher:
                         logger.warning(f"任务 {task_id} 恢复补丁快照失败，本次从干净工作区重新编码: {restore_msg}")
                         clear_snapshot(task_id)
                         saved_memory = ""
+                        saved_verified_tools = []
             except Exception as restore_exc:
                 logger.warning(f"任务 {task_id} 快照恢复流程异常（忽略并继续）: {restore_exc}")
 
@@ -333,13 +337,16 @@ class PipelineDispatcher:
                 "log_callback": _log_cb,
                 "human_guidance": human_guidance,
             }
-            if saved_memory:
+            if saved_memory or saved_verified_tools:
                 try:
                     sig_params = inspect.signature(coder_runner.run).parameters
-                    if "compacted_memory" in sig_params or any(
+                    has_varkw = any(
                         p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
-                    ):
+                    )
+                    if saved_memory and ("compacted_memory" in sig_params or has_varkw):
                         run_kwargs["compacted_memory"] = saved_memory
+                    if saved_verified_tools and ("verified_tools_memory" in sig_params or has_varkw):
+                        run_kwargs["verified_tools_memory"] = saved_verified_tools
                 except (TypeError, ValueError):
                     pass
 
@@ -455,30 +462,14 @@ class PipelineDispatcher:
                 task.status = TaskStatus.FAILED
                 task.error_message = result.summary or "编码执行失败"
 
-            # 非成功终态（失败/中止/需人工）保存非空 Worktree 补丁快照与跨轮记忆，供下次「重试编码」还原续跑
+            # 非成功终态（失败/中止/需人工）保存非空 Worktree 补丁快照、跨轮记忆与已验证工具链，供下次「重试编码」还原续跑
             if task.status != TaskStatus.SUCCESS:
-                save_snapshot(task_id, wt_path, compacted_memory=getattr(result, "compacted_memory", ""))
-
-            # 将编码与验证结果（白盒报告）自动回写到关联 GitLab Issue 评论区
-            token_val = (getattr(settings, "GITLAB_PRIVATE_TOKEN", "") or "").strip()
-            if task.gitlab_issue_iid and token_val and "placeholder" not in token_val:
-                note_body = GitLabIssueService.build_verification_note(
-                    passed=(task.status == TaskStatus.SUCCESS),
-                    branch_name=target_branch,
-                    base_branch=task.base_branch,
-                    commit_sha=str(task.coder_preview.get("commit_sha") or ""),
-                    mr_iid=task.gitlab_mr_iid,
-                    mr_url=task.gitlab_mr_url,
-                    changed_files=result.changed_files,
-                    summary=result.summary,
-                    test_output=getattr(result, "test_output", ""),
-                    review_report=result.review_report,
-                    error_message=task.error_message,
-                    total_tokens=int((task.token_usage or {}).get("total_tokens", 0)),
+                save_snapshot(
+                    task_id,
+                    wt_path,
+                    compacted_memory=getattr(result, "compacted_memory", ""),
+                    verified_tools_memory=getattr(result, "verified_tools_memory", ()),
                 )
-                if GitLabIssueService.add_issue_note(task.project_id, task.gitlab_issue_iid, note_body):
-                    note_log = f"[Issue] 已将验证报告回写至 Issue #{task.gitlab_issue_iid} 评论区"
-                    task.execution_logs = f"{task.execution_logs.rstrip()}\n{note_log}" if task.execution_logs else note_log
 
             task.save(update_fields=[
                 "status",

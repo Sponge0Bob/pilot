@@ -111,6 +111,13 @@ def test_run_sandboxed_command_timeout_kills_process(tmp_path: Path):
     assert res.exit_code == 124
 
 
+def test_run_sandboxed_command_idle_timeout_kills_silent_hang(tmp_path: Path):
+    res = run_sandboxed_command(tmp_path, "sleep 10", timeout=30, idle_timeout=1)
+    assert res.timed_out is True
+    assert res.exit_code == 124
+    assert "IDLE TIMEOUT" in res.stderr
+
+
 def test_run_sandboxed_command_truncates_long_output(tmp_path: Path):
     res = run_sandboxed_command(tmp_path, "python3 -c \"print('A' * 8000)\"")
     assert res.exit_code == 0

@@ -26,8 +26,6 @@ class CoderGraphState(TypedDict, total=False):
     verification_checklist: list[str]
     subtasks: list[dict[str, Any]]
     shared_contract: str
-    worker_results: list[dict[str, Any]]
-    army_merge_conflicts: list[str]
     loop_count: int
     start_time: float
     max_duration_seconds: int  # 3600
@@ -43,6 +41,8 @@ class CoderGraphState(TypedDict, total=False):
     pivot_hint: str
     pivot_used: bool
     compacted_memory: str
+    verified_tools_memory: list[str]
+    coder_messages: list[Any]
     task_token_budget: int
     round_token_limit: int
 

@@ -6,6 +6,7 @@ from __future__ import annotations
 import logging
 import time
 from abc import ABC, abstractmethod
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Callable
 
@@ -69,6 +70,7 @@ class DeepAgentsLangGraphRunner(CoderRunner):
         thread_id: str | None = None,
         checkpointer: Any | None = None,
         compacted_memory: str = "",
+        verified_tools_memory: Sequence[str] | None = None,
     ) -> CoderResult:
         wt_path = Path(worktree_path).resolve()
         token_tracker = TokenTracker()
@@ -104,6 +106,9 @@ class DeepAgentsLangGraphRunner(CoderRunner):
             "evaluation_result": evaluation_result or {},
             "human_guidance": human_guidance,
             "compacted_memory": compacted_memory,
+            "verified_tools_memory": [
+                str(c).strip() for c in (verified_tools_memory or ()) if str(c or "").strip()
+            ],
             "start_time": time.time(),
             "max_duration_seconds": self._max_duration_seconds,
             "loop_count": 0,
@@ -129,6 +134,7 @@ class DeepAgentsLangGraphRunner(CoderRunner):
                 test_output=final_state.get("test_output", ""),
                 escalation_reason=final_state.get("escalation_reason", ""),
                 compacted_memory=final_state.get("compacted_memory", ""),
+                verified_tools_memory=list(final_state.get("verified_tools_memory") or []),
                 loop_count=int(final_state.get("loop_count", 0)),
                 token_usage=token_tracker.to_dict(),
                 eval_metrics=dict(final_state.get("eval_metrics") or {}),
@@ -177,13 +183,31 @@ class PiSdkRunner(CoderRunner):
         raise NotImplementedError("PiSdkRunner 为预留扩展引擎，当前默认使用 DeepAgentsLangGraphRunner")
 
 
+def _has_anthropic_config() -> bool:
+    api_key = (getattr(settings, "ANTHROPIC_API_KEY", "") or "").strip()
+    base_url = (getattr(settings, "ANTHROPIC_BASE_URL", "") or "").strip()
+    valid_key = bool(api_key) and "placeholder" not in api_key and "your_" not in api_key
+    return valid_key or bool(base_url)
+
+
 def get_coder_runner(engine: str | None = None) -> CoderRunner:
-    """根据 CODER_ENGINE 配置实例化编码引擎"""
-    selected = (engine or getattr(settings, "CODER_ENGINE", "langgraph")).strip().lower()
-    if selected in ("langgraph", "deepagents", ""):
+    """配置了有效 ANTHROPIC_* 自动走 ClaudeCodeRunner，否则走 DeepAgentsLangGraphRunner（保留 engine 参数供单测/内部显式指定）"""
+    if engine is None:
+        if _has_anthropic_config():
+            from app.agents.coder.claude_code_runner import ClaudeCodeRunner
+
+            return ClaudeCodeRunner()
         return DeepAgentsLangGraphRunner()
+
+    selected = engine.strip().lower()
+    if selected in ("langgraph", "deepagents"):
+        return DeepAgentsLangGraphRunner()
+    if selected in ("claude_code", "claude-code", "claudecode", "claude"):
+        from app.agents.coder.claude_code_runner import ClaudeCodeRunner
+
+        return ClaudeCodeRunner()
     if selected == "opencode":
         return OpenCodeRunner()
     if selected in ("pi", "pi_sdk"):
         return PiSdkRunner()
-    raise ValueError(f"不支持的 CODER_ENGINE: {selected}")
+    raise ValueError(f"不支持的编码引擎: {selected}")

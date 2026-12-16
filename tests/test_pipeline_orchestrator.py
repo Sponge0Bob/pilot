@@ -231,18 +231,12 @@ def test_orchestrator_pushes_and_creates_mr_to_selected_base_branch(tmp_path: Pa
     monkeypatch.setattr(settings, "GITLAB_PRIVATE_TOKEN", "real-test-token")
 
     captured_mr: dict = {}
-    captured_notes: list[tuple[int, int, str]] = []
 
     def _fake_mr(**kwargs):
         captured_mr.update(kwargs)
         return {"iid": 88, "web_url": "https://gitlab.example.com/team/demo/-/merge_requests/88", "title": kwargs["title"]}
 
-    def _fake_note(project_id, issue_iid, body):
-        captured_notes.append((project_id, issue_iid, body))
-        return True
-
     monkeypatch.setattr(GitLabMergeRequestService, "create_or_update_merge_request", staticmethod(_fake_mr))
-    monkeypatch.setattr(GitLabIssueService, "add_issue_note", staticmethod(_fake_note))
 
     class _EditRunner:
         def run(self, worktree_path, task_markdown, **kwargs):
@@ -284,10 +278,6 @@ def test_orchestrator_pushes_and_creates_mr_to_selected_base_branch(tmp_path: Pa
     assert captured_mr["reviewer_username"] == "mr_owner"
     assert "# 需求" in captured_mr["task_markdown"]
     assert "Ran 5 tests OK" in captured_mr["test_output"]
-    assert len(captured_notes) == 1
-    assert captured_notes[0][0] == 77 and captured_notes[0][1] == 15
-    assert "Ran 5 tests OK" in captured_notes[0][2]
-    assert "!88" in captured_notes[0][2]
 
     mr_desc = GitLabMergeRequestService.build_mr_description(
         issue_iid=15,
@@ -299,3 +289,72 @@ def test_orchestrator_pushes_and_creates_mr_to_selected_base_branch(tmp_path: Pa
     )
     assert "## 需求 Spec 摘要" in mr_desc
     assert "## 沙箱测试验证输出" in mr_desc
+
+
+def test_orchestrator_persists_and_restores_verified_tools_memory_on_retry(tmp_path: Path, monkeypatch):
+    """验证编排器在失败时将 verified_tools_memory 落盘，重试时恢复注入 runner.run，成功后清理快照"""
+    from app.agents.coder.schemas import CoderResult, CoderStatus
+    from app.agents.coder.snapshot import load_snapshot_tools
+    from app.core.config import settings
+
+    remote_bare = _init_remote_bare_repo(tmp_path)
+    wt_base = tmp_path / "wt-tools-retry"
+    monkeypatch.setattr(settings, "WORKTREE_BASE_DIR", str(wt_base))
+
+    user, _ = User.objects.get_or_create(username="tools_retry_user", defaults={"password": "pw"})
+    task = CodingTask.objects.create(
+        user=user,
+        title="fix: 重试恢复已验证工具链",
+        project_id=88,
+        project_name="team/demo",
+        base_branch="dev",
+        task_markdown="# 修复",
+        status=TaskStatus.QUEUED,
+        evaluation_result={"clone_url": str(remote_bare)},
+    )
+
+    observed_kwargs: list[dict] = []
+
+    class _FailThenPassRunner:
+        def __init__(self):
+            self.calls = 0
+
+        def run(self, worktree_path, task_markdown, **kwargs):
+            self.calls += 1
+            observed_kwargs.append(dict(kwargs))
+            if self.calls == 1:
+                return CoderResult(
+                    status=CoderStatus.FAILED,
+                    summary="第 1 次失败",
+                    compacted_memory="已定位 calc.py",
+                    verified_tools_memory=["uv run pytest -q", "docker run --rm app-img"],
+                )
+            (Path(worktree_path) / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+            return CoderResult(
+                status=CoderStatus.SUCCESS,
+                diff_patch="--- a/calc.py\n+++ b/calc.py\n@@ -1,2 +1,2 @@\n def add(a, b):\n-    return a - b\n+    return a + b\n",
+                changed_files=["calc.py"],
+                summary="重试修复成功",
+                review_report="PASS",
+                test_output="1 passed",
+                verified_tools_memory=list(kwargs.get("verified_tools_memory") or []),
+            )
+
+    wt_mgr = WorktreeManager(base_dir=wt_base)
+    monkeypatch.setattr(wt_mgr, "push_branch", lambda *args, **kwargs: None)
+    runner = _FailThenPassRunner()
+    dispatcher = PipelineDispatcher(max_workers=1)
+
+    # 第 1 次执行失败：无 diff 也会持久化 compacted_memory 与 verified_tools_memory
+    dispatcher.submit_task(str(task.id), async_exec=False, runner=runner, worktree_manager=wt_mgr)
+    task.refresh_from_db()
+    assert task.status == TaskStatus.FAILED
+    assert load_snapshot_tools(str(task.id)) == ["uv run pytest -q", "docker run --rm app-img"]
+
+    # 第 2 次重试：自动将 saved_verified_tools 注入 runner.run，成功后清理快照
+    dispatcher.submit_task(str(task.id), async_exec=False, runner=runner, worktree_manager=wt_mgr)
+    task.refresh_from_db()
+    assert task.status == TaskStatus.SUCCESS
+    assert observed_kwargs[1].get("verified_tools_memory") == ["uv run pytest -q", "docker run --rm app-img"]
+    assert observed_kwargs[1].get("compacted_memory") == "已定位 calc.py"
+    assert load_snapshot_tools(str(task.id)) == []

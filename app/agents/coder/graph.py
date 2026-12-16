@@ -8,7 +8,6 @@ from typing import Any, Callable
 from langgraph.graph import END, StateGraph
 
 from app.agents.coder.context.token_manager import TokenTracker
-from app.agents.coder.nodes.army import army_node
 from app.agents.coder.nodes.coder_node import coder_node
 from app.agents.coder.nodes.context_loader import context_loader_node
 from app.agents.coder.nodes.planner import planner_node
@@ -21,11 +20,13 @@ from app.agents.coder.state import CoderGraphState
 
 
 def _finalize_node(state: CoderGraphState) -> dict:
+    verified_tools = list(state.get("verified_tools_memory") or [])
     status = state.get("status")
     if status in (CoderStatus.NEEDS_HUMAN.value, CoderStatus.FAILED.value):
         return {
             "status": status,
             "summary": state.get("summary") or state.get("error_message") or state.get("escalation_reason") or "任务未完成",
+            "verified_tools_memory": verified_tools,
         }
 
     changed = state.get("changed_files") or []
@@ -38,6 +39,7 @@ def _finalize_node(state: CoderGraphState) -> dict:
     return {
         "status": CoderStatus.SUCCESS.value,
         "summary": summary,
+        "verified_tools_memory": verified_tools,
     }
 
 
@@ -66,19 +68,6 @@ def build_coder_graph(
     workflow.add_node("context_loader", lambda s: context_loader_node(s, log_cb=log_cb))
     workflow.add_node("planner", lambda s: planner_node(s, llm=decision_llm, token_tracker=token_tracker, log_cb=log_cb))
     workflow.add_node(
-        "army",
-        lambda s: army_node(
-            s,
-            llm=_select_coder_llm(s),
-            backend=backend,
-            token_tracker=token_tracker,
-            cancel_checker=cancel_checker,
-            log_cb=log_cb,
-            agent_factory=agent_factory,
-            worktree_manager=worktree_manager,
-        ),
-    )
-    workflow.add_node(
         "coder",
         lambda s: coder_node(
             s,
@@ -101,16 +90,7 @@ def build_coder_graph(
     def _route_after_planner(state: CoderGraphState) -> str:
         if state.get("status") == CoderStatus.NEEDS_HUMAN.value:
             return "finalize"
-        if state.get("execution_mode") == "parallel" and len(state.get("subtasks") or []) >= 2:
-            return "army"
         return "coder"
-
-    def _route_after_army(state: CoderGraphState) -> str:
-        if state.get("status") in (CoderStatus.FAILED.value, CoderStatus.NEEDS_HUMAN.value):
-            return "finalize"
-        if state.get("army_merge_conflicts"):
-            return "coder"
-        return "test_runner"
 
     def _route_after_coder(state: CoderGraphState) -> str:
         if state.get("status") in (CoderStatus.FAILED.value, CoderStatus.NEEDS_HUMAN.value):
@@ -132,8 +112,7 @@ def build_coder_graph(
             return "finalize"
         return "coder"
 
-    workflow.add_conditional_edges("planner", _route_after_planner, {"finalize": "finalize", "army": "army", "coder": "coder"})
-    workflow.add_conditional_edges("army", _route_after_army, {"finalize": "finalize", "coder": "coder", "test_runner": "test_runner"})
+    workflow.add_conditional_edges("planner", _route_after_planner, {"finalize": "finalize", "coder": "coder"})
     workflow.add_conditional_edges("coder", _route_after_coder, {"finalize": "finalize", "test_runner": "test_runner"})
     workflow.add_conditional_edges("test_runner", _route_after_test, {"reviewer": "reviewer", "reflector": "reflector"})
     workflow.add_conditional_edges("reviewer", _route_after_review, {"finalize": "finalize", "reflector": "reflector"})

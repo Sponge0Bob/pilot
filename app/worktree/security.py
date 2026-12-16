@@ -3,14 +3,19 @@ security.py - Worktree 沙箱安全边界、环境变量脱敏与受控命令执
 """
 from __future__ import annotations
 
+import logging
 import os
 import re
 import signal
 import subprocess
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
 from app.core.config import BASE_DIR, settings
+
+logger = logging.getLogger(__name__)
 
 
 class SandboxViolationError(Exception):
@@ -194,13 +199,25 @@ _REDIRECT_TARGET_RE = re.compile(
 )
 
 
-def _is_outside_write_target(target: str, root_resolved: Path | None) -> bool:
+def _is_outside_write_target(
+    target: str,
+    root_resolved: Path | None,
+    allow_tmp: bool = False,
+) -> bool:
     clean = target.strip().strip("'\"")
     if not clean or clean.startswith("&") or clean == "/dev/null":
         return False
     if clean.startswith("~") or ".." in Path(clean).parts:
         return True
     if clean.startswith("/") or re.match(r"^[A-Za-z]:[/\\]", clean):
+        if allow_tmp and (clean == "/tmp" or clean.startswith("/tmp/")):
+            try:
+                tmp_root = Path("/tmp").resolve()
+                resolved_target = Path(clean).resolve()
+                if resolved_target != tmp_root and resolved_target.is_relative_to(tmp_root):
+                    return False
+            except OSError:
+                return True
         if root_resolved is None:
             return True
         try:
@@ -210,7 +227,11 @@ def _is_outside_write_target(target: str, root_resolved: Path | None) -> bool:
     return False
 
 
-def validate_command_policy(cmd: str, worktree_root: Path | None = None) -> None:
+def validate_command_policy(
+    cmd: str,
+    worktree_root: Path | None = None,
+    allow_tmp: bool = False,
+) -> None:
     """校验沙箱命令策略，拦截高危越界操作与工作区外写入"""
     if not isinstance(cmd, str) or not cmd.strip():
         raise SandboxViolationError("执行命令不能为空")
@@ -234,7 +255,7 @@ def validate_command_policy(cmd: str, worktree_root: Path | None = None) -> None
 
     for match in _REDIRECT_TARGET_RE.finditer(cmd):
         target = next((g for g in match.groups() if g), "")
-        if _is_outside_write_target(target, root_resolved):
+        if _is_outside_write_target(target, root_resolved, allow_tmp=allow_tmp):
             raise SandboxViolationError(f"禁止向沙箱工作区外路径写入文件: {target}")
 
 
@@ -254,13 +275,15 @@ def run_sandboxed_command(
     timeout: int | None = None,
     backend: str = "local",
     extra_env: dict[str, str] | None = None,
+    idle_timeout: int | None = None,
+    allow_tmp: bool = False,
 ) -> CommandResult:
     """
     在隔离的 worktree_root 目录内执行受控命令。
     预留 backend="bwrap" / "docker" 分支接口，默认 "local" 保证零依赖跨平台可用。
     """
     root_resolved = Path(worktree_root).resolve()
-    validate_command_policy(cmd, worktree_root=root_resolved)
+    validate_command_policy(cmd, worktree_root=root_resolved, allow_tmp=allow_tmp)
     if not root_resolved.is_dir():
         raise SandboxViolationError(f"沙箱工作目录不存在: {root_resolved}")
 
@@ -270,6 +293,11 @@ def run_sandboxed_command(
         raise ValueError(f"未知沙箱后端: {backend}")
 
     effective_timeout = timeout if timeout is not None else settings.TEST_TIMEOUT_SECONDS
+    effective_idle_timeout = (
+        idle_timeout
+        if idle_timeout is not None
+        else min(int(effective_timeout), 300)
+    )
     env = scrub_env(extra_env)
 
     if os.name == "nt":
@@ -293,12 +321,51 @@ def run_sandboxed_command(
         **popen_kwargs,
     )
 
+    stdout_chunks: list[str] = []
+    stderr_chunks: list[str] = []
+    io_lock = threading.Lock()
+    start_at = time.monotonic()
+    last_output_at = [start_at]
+    last_heartbeat_at = [start_at]
+
+    def _drain(stream, sink: list[str]) -> None:
+        if stream is None:
+            return
+        try:
+            while True:
+                chunk = stream.read(4096)
+                if not chunk:
+                    break
+                with io_lock:
+                    sink.append(chunk)
+                    last_output_at[0] = time.monotonic()
+        except Exception:
+            pass
+
+    t_out = threading.Thread(target=_drain, args=(proc.stdout, stdout_chunks), daemon=True)
+    t_err = threading.Thread(target=_drain, args=(proc.stderr, stderr_chunks), daemon=True)
+    t_out.start()
+    t_err.start()
+
     timed_out = False
-    try:
-        raw_stdout, raw_stderr = proc.communicate(timeout=effective_timeout)
-        exit_code = proc.returncode
-    except subprocess.TimeoutExpired:
-        timed_out = True
+    idle_timed_out = False
+    while proc.poll() is None:
+        now = time.monotonic()
+        if (now - start_at) >= effective_timeout:
+            timed_out = True
+            break
+        with io_lock:
+            silent_sec = now - last_output_at[0]
+        if silent_sec >= effective_idle_timeout:
+            timed_out = True
+            idle_timed_out = True
+            break
+        if silent_sec >= 60 and (now - last_heartbeat_at[0]) >= 60:
+            last_heartbeat_at[0] = now
+            logger.info(f"[Sandbox] 命令已连续 {int(silent_sec)}s 无新输出，持续监控中: {cmd[:100]}")
+        time.sleep(0.2)
+
+    if timed_out:
         try:
             if os.name == "nt":
                 subprocess.run(
@@ -310,16 +377,32 @@ def run_sandboxed_command(
                 os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
         except Exception:
             proc.kill()
-        raw_stdout, raw_stderr = proc.communicate()
+        try:
+            proc.wait(timeout=2)
+        except Exception:
+            pass
         exit_code = 124
+    else:
+        exit_code = proc.returncode
+
+    t_out.join(timeout=1.0)
+    t_err.join(timeout=1.0)
+    raw_stdout = "".join(stdout_chunks)
+    raw_stderr = "".join(stderr_chunks)
 
     stdout_redacted = redact_secrets(raw_stdout or "")
     stderr_redacted = redact_secrets(raw_stderr or "")
     if timed_out:
-        timeout_hint = (
-            f"[TIMEOUT] 命令执行超过 {effective_timeout}s 已自动中止，"
-            "请结合已输出日志排查是否出现死锁、等待交互输入或资源耗尽。"
-        )
+        if idle_timed_out:
+            timeout_hint = (
+                f"[IDLE TIMEOUT] 命令连续 {int(effective_idle_timeout)}s 无任何输出"
+                "（疑似死锁、等待交互输入或扫描百 GB 大目录卡死），已自动中止。"
+            )
+        else:
+            timeout_hint = (
+                f"[TIMEOUT] 命令执行超过 {effective_timeout}s 已自动中止，"
+                "请结合已输出日志排查是否出现死锁、等待交互输入或资源耗尽。"
+            )
         stderr_redacted = f"{timeout_hint}\n{stderr_redacted}".strip()
     stdout_final, out_trunc = _truncate_output(stdout_redacted)
     stderr_final, err_trunc = _truncate_output(stderr_redacted)

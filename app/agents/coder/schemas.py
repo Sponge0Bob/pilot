@@ -20,6 +20,7 @@ class CoderResult:
     test_output: str = ""            # TestRunner 沙箱实际测试输出
     escalation_reason: str = ""      # NEEDS_HUMAN 时的结构化诊断
     compacted_memory: str = ""       # 跨轮/跨重试工作记忆摘要
+    verified_tools_memory: list[str] = field(default_factory=list)  # 已验证可用环境与工具链账本
     loop_count: int = 0
     token_usage: dict[str, int] = field(default_factory=lambda: {
         "prompt_tokens": 0, "cached_tokens": 0, "completion_tokens": 0, "total_tokens": 0

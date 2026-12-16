@@ -12,6 +12,7 @@ import json
 import logging
 import re
 import subprocess
+from collections.abc import Sequence
 from pathlib import Path
 
 from app.core.config import BASE_DIR, settings
@@ -43,10 +44,28 @@ def _meta_path(task_id: str) -> Path:
     return snapshots_dir() / f"task_{_safe_task_key(task_id)}.meta.json"
 
 
-def save_snapshot(task_id: str, worktree_path: Path | str, compacted_memory: str = "") -> bool:
-    """捕获 worktree 当前全部未提交变更（已脱敏、排除敏感文件）与工作记忆摘要，非空时落盘"""
+def _normalize_verified_tools(verified_tools_memory: Sequence[str] | None) -> list[str]:
+    """清洗并去重已验证工具链命令列表，保持原始顺序"""
+    seen: set[str] = set()
+    result: list[str] = []
+    for item in verified_tools_memory or ():
+        cmd = str(item or "").strip()
+        if cmd and cmd not in seen:
+            seen.add(cmd)
+            result.append(cmd)
+    return result
+
+
+def save_snapshot(
+    task_id: str,
+    worktree_path: Path | str,
+    compacted_memory: str = "",
+    verified_tools_memory: Sequence[str] = (),
+) -> bool:
+    """捕获 worktree 当前全部未提交变更（已脱敏、排除敏感文件）、工作记忆摘要与已验证工具账本，非空时落盘"""
     tid = _safe_task_key(task_id)
     clean_memory = str(compacted_memory or "").strip()
+    clean_tools = _normalize_verified_tools(verified_tools_memory)
     try:
         diff_patch, changed_files = capture_worktree_diff(Path(worktree_path), redact=True)
     except Exception as exc:
@@ -54,7 +73,7 @@ def save_snapshot(task_id: str, worktree_path: Path | str, compacted_memory: str
         diff_patch, changed_files = "", []
 
     has_diff = bool(diff_patch.strip() and changed_files)
-    if not has_diff and not clean_memory:
+    if not has_diff and not clean_memory and not clean_tools:
         clear_snapshot(task_id)
         return False
 
@@ -65,14 +84,24 @@ def save_snapshot(task_id: str, worktree_path: Path | str, compacted_memory: str
             _patch_path(task_id).unlink(missing_ok=True)
         _meta_path(task_id).write_text(
             json.dumps(
-                {"task_id": tid, "changed_files": changed_files, "compacted_memory": clean_memory},
+                {
+                    "task_id": tid,
+                    "changed_files": changed_files,
+                    "compacted_memory": clean_memory,
+                    "verified_tools_memory": clean_tools,
+                },
                 ensure_ascii=False,
             ),
             encoding="utf-8",
         )
+        extras: list[str] = []
+        if clean_memory:
+            extras.append("含跨轮记忆")
+        if clean_tools:
+            extras.append(f"含 {len(clean_tools)} 条已验证工具")
+        extra_str = f", {', '.join(extras)}" if extras else ""
         logger.info(
-            f"[Snapshot] 任务 {tid} 已保存断点快照 ({len(changed_files)} 个文件"
-            f"{', 含跨轮记忆' if clean_memory else ''})"
+            f"[Snapshot] 任务 {tid} 已保存断点快照 ({len(changed_files)} 个文件{extra_str})"
         )
         return True
     except Exception as exc:
@@ -92,16 +121,31 @@ def load_snapshot(task_id: str) -> str:
         return ""
 
 
-def load_snapshot_memory(task_id: str) -> str:
-    """读取上次中断保存的工作记忆摘要；无记录或读取失败时返回空字符串"""
+def _load_snapshot_meta(task_id: str) -> dict:
+    """读取快照元信息 JSON；不存在或解析失败时返回空字典"""
     meta_file = _meta_path(task_id)
     if not meta_file.exists():
-        return ""
+        return {}
     try:
         data = json.loads(meta_file.read_text(encoding="utf-8"))
-        return str(data.get("compacted_memory") or "").strip() if isinstance(data, dict) else ""
+        return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
-        return ""
+        return {}
+
+
+def load_snapshot_memory(task_id: str) -> str:
+    """读取上次中断保存的工作记忆摘要；无记录或读取失败时返回空字符串"""
+    data = _load_snapshot_meta(task_id)
+    return str(data.get("compacted_memory") or "").strip()
+
+
+def load_snapshot_tools(task_id: str) -> list[str]:
+    """读取上次中断保存的已验证工具链账本；兼容旧快照格式，无字段或读取失败时返回空列表"""
+    data = _load_snapshot_meta(task_id)
+    raw = data.get("verified_tools_memory")
+    if not isinstance(raw, list):
+        return []
+    return _normalize_verified_tools(raw)
 
 
 def has_snapshot(task_id: str) -> bool:
