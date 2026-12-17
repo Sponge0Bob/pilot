@@ -6,7 +6,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>我的任务 - ab-pilot AI 自主编程流水线</title>
   <link rel="icon" type="image/svg+xml" href="{% static 'web/favicon.svg' %}">
-  <link rel="stylesheet" href="{% static 'web/css/stratisvibe.css' %}?v=20261214c">
+  <link rel="stylesheet" href="{% static 'web/css/stratisvibe.css' %}?v=20261216e">
   <script src="{% static 'web/js/marked.min.js' %}"></script>
 </head>
 <body>
@@ -135,11 +135,6 @@
                     <line x1="10" y1="14" x2="21" y2="3"></line>
                   </svg>
                 </a>
-                {% if task.gitlab_mr_url %}
-                <div style="margin-top: 4px;">
-                  <a href="{{ task.gitlab_mr_url }}" target="_blank" rel="noopener noreferrer" style="color: var(--indigo); font-family: var(--font-sans); font-size: 12px; font-weight: 700; text-decoration: underline;">MR !{{ task.gitlab_mr_iid }} ↗</a>
-                </div>
-                {% endif %}
                 {% elif task.status == "CONFIRMING" %}
                 <button type="button" class="btn-preview-issue issue-confirm-tag" data-task-id="{{ task.id }}" title="预览拟建 Issue 内容并确认立项">
                   <span>● 待确认立项</span>
@@ -182,7 +177,7 @@
               <td style="text-align: right; white-space: nowrap;">
                 <div style="display: inline-flex; align-items: center; gap: 6px; justify-content: flex-end;">
                   {% if task.gitlab_mr_url %}
-                  <a href="{{ task.gitlab_mr_url }}" target="_blank" rel="noopener noreferrer" class="btn-action-subtle btn-mr-link" title="打开 GitLab Merge Request" style="color: var(--indigo); font-weight: 700; text-decoration: none;">
+                  <a href="{{ task.gitlab_mr_url }}" target="_blank" rel="noopener noreferrer" class="btn-action-subtle btn-mr-link" title="打开 GitLab Merge Request" style="color: #0e7490; border-color: #a5f3fc; background: var(--accent-light); font-weight: 700; text-decoration: none;">
                     MR !{{ task.gitlab_mr_iid|default:"" }} ↗
                   </a>
                   {% endif %}
@@ -230,9 +225,9 @@
 
   <!-- 交互与 CI/CD 实时轮询脚本 -->
   <script src="{% static 'web/js/common.js' %}?v=20261209a"></script>
-  <script src="{% static 'web/js/tasks-page.js' %}?v=20261214d"></script>
-  <script src="{% static 'web/js/debug-log-viewer.js' %}?v=20261211c"></script>
-  <script src="{% static 'web/js/tasks-board.js' %}?v=20261210e"></script>
+  <script src="{% static 'web/js/tasks-page.js' %}?v=20261216j"></script>
+  <script src="{% static 'web/js/debug-log-viewer.js' %}?v=20261216g"></script>
+  <script src="{% static 'web/js/tasks-board.js' %}?v=20261216f"></script>
 
   <!-- Issue 预览与确认立项模态框 -->
   <div id="issuePreviewModal" class="stratis-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="previewIssueTitle">
@@ -311,6 +306,17 @@
         <button type="button" id="btnCloseDebugLog" style="font-size: 20px; color: var(--text-light); background: none; border: none; cursor: pointer; padding: 4px 8px;">✕</button>
       </div>
       <div style="padding: 20px 24px; overflow-y: auto; background: #ffffff; display: flex; flex-direction: column; gap: 18px;">
+        <div id="debugLiveProgress" class="live-progress-card" style="display: none;">
+          <div class="live-progress-head">
+            <div class="live-progress-meta">
+              <span style="font-size: 12px; font-weight: 700; color: var(--primary-color);">当前进展</span>
+              <span id="debugLiveStage" class="live-progress-stage"></span>
+            </div>
+            <span id="debugLiveHeartbeat" class="live-progress-heartbeat"></span>
+          </div>
+          <div id="debugLiveSummary" class="live-progress-summary"></div>
+          <ul id="debugLiveActions" class="live-progress-actions"></ul>
+        </div>
         <div>
           <div style="font-size: 12px; font-weight: 700; color: var(--primary-color); margin-bottom: 8px;">
             执行流程
@@ -354,8 +360,7 @@
         </div>
       </div>
       <div style="padding: 14px 24px; border-top: 1px solid var(--border-color); background: #f8fafc; display: flex; justify-content: flex-end; gap: 10px;">
-        <button type="button" id="btnCopyDebugLog" class="outline-btn btn-sm">复制完整日志</button>
-        <button type="button" onclick="document.getElementById('debugLogModal').classList.remove('active')" class="btn-main btn-sm">
+        <button type="button" id="btnFooterCloseDebugLog" class="btn-main btn-sm">
           关闭窗口
         </button>
       </div>

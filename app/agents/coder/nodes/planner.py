@@ -150,9 +150,9 @@ def planner_node(
     difficulty_score = max(1, min(5, difficulty_score))
 
     complexity, max_loops, recursion_limit, task_budget_ratio, round_budget_ratio = _DIFFICULTY_PROFILE[difficulty_score]
-    base_budget = int(getattr(settings, "MAX_TASK_TOKENS", 10_000_000) or 10_000_000)
-    task_token_budget = max(500_000, int(base_budget * task_budget_ratio))
-    round_token_limit = max(250_000, int(task_token_budget * round_budget_ratio))
+    base_budget = int(getattr(settings, "MAX_TASK_TOKENS", 0) or 0)
+    task_token_budget = max(500_000, int(base_budget * task_budget_ratio)) if base_budget > 0 else 0
+    round_token_limit = max(250_000, int(task_token_budget * round_budget_ratio)) if task_token_budget > 0 else 0
     current_duration = state.get("max_duration_seconds")
     if current_duration is None or current_duration >= 3600:
         max_duration_seconds = max(int(current_duration or 3600), _DIFFICULTY_MAX_DURATION[difficulty_score])

@@ -3,7 +3,14 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
-from claude_agent_sdk import AssistantMessage, ResultMessage, TextBlock, ToolUseBlock
+from claude_agent_sdk import (
+    AssistantMessage,
+    ResultMessage,
+    TextBlock,
+    ToolResultBlock,
+    ToolUseBlock,
+    UserMessage,
+)
 
 from app.agents.coder.claude_code_runner import (
     ClaudeCodeRunner,
@@ -11,6 +18,7 @@ from app.agents.coder.claude_code_runner import (
     build_coder_prompt,
     build_sdk_env,
     check_tool_boundary,
+    review_claude_code_delivery,
     resolve_anthropic_config,
 )
 from app.agents.coder.runner import get_coder_runner
@@ -62,6 +70,12 @@ def test_build_sdk_env_and_prompt():
     assert env["ANTHROPIC_AUTH_TOKEN"] == "secret-key"
     assert env["ANTHROPIC_MODEL"] == "qwen3-coder"
     assert env["ANTHROPIC_DEFAULT_SONNET_MODEL"] == "qwen3-coder"
+    assert "NO_PROXY" not in env
+
+    local_env = build_sdk_env("http://192.0.2.10:11000", "local-vllm", "test-model")
+    assert "192.0.2.10" in local_env["NO_PROXY"]
+    assert "127.0.0.1" in local_env["NO_PROXY"]
+    assert local_env["no_proxy"] == local_env["NO_PROXY"]
 
     prompt = build_coder_prompt(
         "## 需求\n修改 hello",
@@ -121,7 +135,10 @@ def test_claude_code_runner_success_with_diff(tmp_path: Path):
     repo = _init_temp_git_repo(tmp_path)
     logs: list[str] = []
 
+    seen_stage_tools: list[list[str]] = []
+
     async def fake_query(*, prompt: str, options):
+        seen_stage_tools.append(list(options.allowed_tools or []))
         (repo / "app.py").write_text("def hello():\n    return 'new'\n", encoding="utf-8")
         yield AssistantMessage(
             content=[
@@ -152,10 +169,21 @@ def test_claude_code_runner_success_with_diff(tmp_path: Path):
     assert res.status == CoderStatus.SUCCESS
     assert res.changed_files == ["app.py"]
     assert "+    return 'new'" in res.diff_patch
-    assert res.loop_count == 2
-    assert res.token_usage["total_tokens"] == 190
+    assert res.loop_count == 8
+    assert res.token_usage["total_tokens"] == 760
     assert res.eval_metrics["claude_session_id"] == "sess-1"
     assert "[CLAUDE_SESSION_ID:sess-1]" in res.compacted_memory
+    assert seen_stage_tools == [
+        ["Read", "Glob", "Grep"],
+        ["Read", "Edit", "Write", "Glob", "Grep"],
+        ["Read", "Edit", "Write", "Bash", "Glob", "Grep"],
+        ["Read", "Edit", "Write", "Bash", "Glob", "Grep"],
+    ]
+    assert any("[Stage 1/5 Plan]" in line for line in logs)
+    assert any("[Stage 2/5 Code]" in line for line in logs)
+    assert any("[Stage 3/5 Test]" in line for line in logs)
+    assert any("[Stage 4/5 Compare]" in line for line in logs)
+    assert any("[Stage 5/5 Done]" in line for line in logs)
     assert any("工具调用: Edit" in line for line in logs)
 
     captured_options = {}
@@ -233,3 +261,215 @@ def test_create_chat_llm_auto_detects_anthropic_and_openai():
         model="mimo-v2.6-flash",
     )
     assert isinstance(oai_llm, ChatOpenAI)
+
+
+def test_claude_code_runner_callbacks_run_off_async_event_loop(tmp_path: Path):
+    """确保 cancel_checker 与 log_callback 在工作线程执行，不触发 Django async-context ORM 异常"""
+    import asyncio
+
+    repo = _init_temp_git_repo(tmp_path)
+    seen_logs: list[str] = []
+
+    def _assert_not_in_event_loop() -> None:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        raise AssertionError("回调不应在 asyncio 事件循环线程内直接执行")
+
+    def sync_cancel() -> bool:
+        _assert_not_in_event_loop()
+        return False
+
+    def sync_log(line: str) -> None:
+        _assert_not_in_event_loop()
+        seen_logs.append(line)
+
+    async def fake_query(*, prompt: str, options):
+        (repo / "app.py").write_text("def hello():\n    return 'async_safe'\n", encoding="utf-8")
+        yield AssistantMessage(content=[TextBlock(text="写入完成")], model="qwen4-35b")
+        yield ResultMessage(
+            subtype="success",
+            duration_ms=20,
+            duration_api_ms=10,
+            is_error=False,
+            num_turns=1,
+            session_id="sess-sync",
+            usage={"input_tokens": 10, "output_tokens": 5},
+            result="完成",
+        )
+
+    runner = ClaudeCodeRunner(api_key="sk-test-valid", model="qwen4-35b", query_fn=fake_query)
+    res = runner.run(repo, "# 任务", cancel_checker=sync_cancel, log_callback=sync_log)
+    assert res.status == CoderStatus.SUCCESS
+    assert any("写入完成" in line for line in seen_logs)
+
+
+def test_claude_code_runner_captures_bash_evidence_and_reviews_with_resume(tmp_path: Path):
+    """验证 Bash 真实输出采集、Reviewer 驳回与基于 session_id 的原会话打回补跑闭环"""
+    repo = _init_temp_git_repo(tmp_path)
+    seen_resumes: list[str | None] = []
+    logs: list[str] = []
+
+    async def fake_query(*, prompt: str, options):
+        seen_resumes.append(options.resume)
+        call_idx = len(seen_resumes)
+        if call_idx == 1:
+            yield ResultMessage(
+                subtype="success",
+                duration_ms=10,
+                duration_api_ms=5,
+                is_error=False,
+                num_turns=1,
+                session_id="sess-loop-1",
+                usage={"input_tokens": 30, "output_tokens": 10},
+                result="已完成规划",
+            )
+        elif call_idx == 2:
+            (repo / "app.py").write_text("def hello():\n    return 'v1'\n", encoding="utf-8")
+            yield ResultMessage(
+                subtype="success",
+                duration_ms=10,
+                duration_api_ms=5,
+                is_error=False,
+                num_turns=1,
+                session_id="sess-loop-1",
+                usage={"input_tokens": 40, "output_tokens": 10},
+                result="已完成编码",
+            )
+        elif call_idx == 3:
+            yield AssistantMessage(
+                content=[ToolUseBlock(id="b1", name="Bash", input={"command": "pytest -q"})],
+                model="qwen4-35b",
+            )
+            yield UserMessage(
+                content=[ToolResultBlock(tool_use_id="b1", content="1 passed in 0.1s", is_error=False)]
+            )
+            yield ResultMessage(
+                subtype="success",
+                duration_ms=20,
+                duration_api_ms=10,
+                is_error=False,
+                num_turns=1,
+                session_id="sess-loop-1",
+                usage={"input_tokens": 30, "output_tokens": 10},
+                result="已跑单测",
+            )
+        elif call_idx == 4:
+            # Stage 4 首轮故意漏跑对比脚本，触发 Reviewer 驳回
+            yield ResultMessage(
+                subtype="success",
+                duration_ms=10,
+                duration_api_ms=5,
+                is_error=False,
+                num_turns=1,
+                session_id="sess-loop-1",
+                usage={"input_tokens": 20, "output_tokens": 5},
+                result="口头声称已完成",
+            )
+        else:
+            yield AssistantMessage(
+                content=[ToolUseBlock(id="b2", name="Bash", input={"command": "python compare_golden.py"})],
+                model="qwen4-35b",
+            )
+            yield UserMessage(
+                content=[ToolResultBlock(tool_use_id="b2", content="DFQ-B diff: 0.0% PASS", is_error=False)]
+            )
+            yield ResultMessage(
+                subtype="success",
+                duration_ms=20,
+                duration_api_ms=10,
+                is_error=False,
+                num_turns=1,
+                session_id="sess-loop-1",
+                usage={"input_tokens": 30, "output_tokens": 10},
+                result="已补跑对比脚本",
+            )
+
+    def fake_reviewer(*, task_markdown: str, diff_patch: str, changed_files: list[str], test_output: str):
+        if "compare_golden.py" not in test_output:
+            return False, "REJECT: 缺少 compare_golden.py 真实对比输出"
+        return True, "PASS: 代码与实测对比均已达标"
+
+    runner = ClaudeCodeRunner(
+        api_key="sk-test-valid",
+        model="qwen4-35b",
+        max_review_rounds=2,
+        query_fn=fake_query,
+        reviewer_fn=fake_reviewer,
+    )
+    res = runner.run(repo, "# 任务\n跑单测并运行 compare_golden.py", log_callback=logs.append)
+
+    assert res.status == CoderStatus.SUCCESS
+    assert seen_resumes == [None, "sess-loop-1", "sess-loop-1", "sess-loop-1", "sess-loop-1"]
+    assert "pytest -q" in res.test_output
+    assert "1 passed in 0.1s" in res.test_output
+    assert "DFQ-B diff: 0.0% PASS" in res.test_output
+    assert res.review_report == "PASS: 代码与实测对比均已达标"
+    assert res.loop_count == 5
+    assert res.token_usage["total_tokens"] == 195
+    assert any("Bash结果 (成功): pytest -q" in line for line in logs)
+
+
+def test_claude_code_runner_reviewer_exhaustion_needs_human(tmp_path: Path):
+    repo = _init_temp_git_repo(tmp_path)
+
+    async def fake_query(*, prompt: str, options):
+        (repo / "app.py").write_text("def hello():\n    return 'v2'\n", encoding="utf-8")
+        yield ResultMessage(
+            subtype="success",
+            duration_ms=10,
+            duration_api_ms=10,
+            is_error=False,
+            num_turns=1,
+            session_id="sess-reject",
+            usage={"input_tokens": 20, "output_tokens": 5},
+            result="完成",
+        )
+
+    runner = ClaudeCodeRunner(
+        api_key="sk-test-valid",
+        model="qwen4-35b",
+        max_review_rounds=1,
+        query_fn=fake_query,
+        reviewer_fn=lambda **_: (False, "REJECT: 仍缺真实测试输出"),
+    )
+    res = runner.run(repo, "# 任务")
+    assert res.status == CoderStatus.NEEDS_HUMAN
+    assert "仍缺真实测试输出" in res.escalation_reason
+
+
+def test_review_claude_code_delivery_rejects_hollow_tests():
+    passed, report = review_claude_code_delivery(
+        task_markdown="# 任务",
+        diff_patch="diff --git a/test_x.py b/test_x.py\n+def test_empty():\n+    pass\n",
+        changed_files=["test_x.py"],
+        test_output="",
+    )
+    assert passed is False
+    assert "空壳测试" in report
+
+
+def test_claude_code_runner_unlimited_turns_without_token_limit(tmp_path: Path, monkeypatch):
+    repo = _init_temp_git_repo(tmp_path)
+    monkeypatch.setattr(settings, "CLAUDE_CODE_MAX_TURNS", 0)
+    seen_max_turns: list[int | None] = []
+
+    async def fake_query(*, prompt: str, options):
+        seen_max_turns.append(options.max_turns)
+        (repo / "app.py").write_text("def hello():\n    return 'v'\n", encoding="utf-8")
+        yield ResultMessage(
+            subtype="success",
+            duration_ms=10,
+            duration_api_ms=5,
+            is_error=False,
+            num_turns=1,
+            session_id="sess-tok",
+            usage={"input_tokens": 80, "output_tokens": 30},
+            result="ok",
+        )
+
+    runner = ClaudeCodeRunner(api_key="sk-test-valid", model="qwen4-35b", query_fn=fake_query)
+    res = runner.run(repo, "# 任务")
+    assert seen_max_turns == [None, None, None, None]
+    assert res.status == CoderStatus.SUCCESS

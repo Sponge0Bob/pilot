@@ -33,7 +33,7 @@
               <polyline points="15 3 21 3 21 9"></polyline>
               <line x1="10" y1="14" x2="21" y2="3"></line>
             </svg>
-          </a>${task.gitlab_mr_url ? `<div style="margin-top:4px;"><a href="${task.gitlab_mr_url}" target="_blank" rel="noopener noreferrer" style="color: var(--indigo); font-family: var(--font-sans); font-size: 12px; font-weight: 700; text-decoration: underline;">MR !${task.gitlab_mr_iid || ''} ↗</a></div>` : ''}`;
+          </a>`;
       } else if (task.status === 'CONFIRMING') {
         issueTd.innerHTML = `
           <button type="button" class="btn-preview-issue issue-confirm-tag" data-task-id="${task.id}" title="预览拟建 Issue 内容并确认立项">
@@ -97,7 +97,7 @@
           mrLink.rel = 'noopener noreferrer';
           mrLink.className = 'btn-action-subtle btn-mr-link';
           mrLink.title = '打开 GitLab Merge Request';
-          mrLink.style.cssText = 'color: var(--indigo); font-weight: 700; text-decoration: none;';
+          mrLink.style.cssText = 'color: #0e7490; border-color: #a5f3fc; background: var(--accent-light); font-weight: 700; text-decoration: none;';
           mrLink.textContent = `MR !${task.gitlab_mr_iid || ''} ↗`;
           actionWrap.insertBefore(mrLink, actionWrap.firstChild);
         } else {
@@ -292,36 +292,192 @@
       const debugBtn = e.target.closest('.btn-debug-log');
       if (debugBtn) {
         const taskId = debugBtn.getAttribute('data-task-id');
-        fetch(`/api/tasks/${taskId}/detail/`)
-          .then(res => res.json())
-          .then(data => {
-            if (data.status === 'ok' && data.task) {
-              const t = data.task;
-              const modal = document.getElementById('debugLogModal');
-              document.getElementById('debugLogTitle').textContent = t.title;
-              document.getElementById('debugLogMeta').innerHTML = `
-                <span>任务ID: <b>${t.id}</b></span>
-                <span>状态: <b>${t.status_display}</b></span>`;
-              const rawLogs = (t.execution_logs && t.execution_logs.trim())
-                ? t.execution_logs
-                : '';
-              const tracePre = document.getElementById('debugTraceContent');
-              tracePre.textContent = rawLogs || '（该任务暂无记录到执行追踪日志，可能是旧版历史任务或测试入库数据）';
-              const structuredEl = document.getElementById('debugTraceStructured');
-              if (window.renderStructuredDebugLogs && structuredEl) {
-                const activeFilter = document.querySelector('.debug-filter-btn.active')?.getAttribute('data-filter') || 'all';
-                window.renderStructuredDebugLogs(rawLogs, structuredEl, activeFilter);
-              }
-              document.getElementById('debugEvalJson').textContent =
-                JSON.stringify(t.evaluation_result || {}, null, 2);
-              modal.classList.add('active');
-            } else {
-              console.error('获取调试日志失败:', data.message);
-            }
-          })
-          .catch(err => console.error('获取调试日志失败:', err));
+        openDebugModalForTask(taskId);
       }
     });
+
+    let activeDebugTaskId = null;
+    let debugPollTimer = null;
+    let summarizingTaskId = null;
+    let lastRenderedLogs = null;
+
+    function stopDebugPolling() {
+      if (debugPollTimer) {
+        clearInterval(debugPollTimer);
+        debugPollTimer = null;
+      }
+    }
+
+    function closeDebugModal() {
+      stopDebugPolling();
+      activeDebugTaskId = null;
+      lastRenderedLogs = null;
+      const modal = document.getElementById('debugLogModal');
+      if (modal) modal.classList.remove('active');
+    }
+
+    function formatHeartbeat(lp) {
+      if (!lp) return '';
+      if (!lp.is_active) return '已结束';
+      if (lp.is_stalled) {
+        const mins = Math.floor((lp.seconds_since_update || 0) / 60);
+        return `已 ${mins} 分钟无新日志`;
+      }
+      const aiAge = lp.ai_summary_age_seconds;
+      if (aiAge !== null && aiAge !== undefined) {
+        if (aiAge < 60) return '巡检: 刚刚';
+        return `巡检: ${Math.floor(aiAge / 60)} 分钟前`;
+      }
+      const sec = lp.seconds_since_update;
+      if (sec === null || sec === undefined) return '运行中';
+      if (sec < 5) return '日志: 刚刚更新';
+      if (sec < 60) return `日志: ${sec} 秒前更新`;
+      return `日志: ${Math.floor(sec / 60)} 分钟前更新`;
+    }
+
+    function renderLiveProgress(lp) {
+      const wrap = document.getElementById('debugLiveProgress');
+      if (!wrap) return;
+      if (!lp) {
+        wrap.style.display = 'none';
+        return;
+      }
+      wrap.style.display = 'flex';
+      const stageEl = document.getElementById('debugLiveStage');
+      const hbEl = document.getElementById('debugLiveHeartbeat');
+      const sumEl = document.getElementById('debugLiveSummary');
+      const actEl = document.getElementById('debugLiveActions');
+
+      if (stageEl) stageEl.textContent = lp.current_stage || '';
+      if (hbEl) {
+        hbEl.textContent = formatHeartbeat(lp);
+        hbEl.classList.toggle('is-stalled', Boolean(lp.is_stalled));
+      }
+      if (sumEl) {
+        sumEl.textContent = lp.ai_summary || lp.headline || '';
+      }
+      if (actEl) {
+        const actions = lp.ai_summary ? [] : (Array.isArray(lp.recent_actions) ? lp.recent_actions : []);
+        actEl.innerHTML = actions.map((a) => `<li>${escapeHtml(a)}</li>`).join('');
+        actEl.style.display = actions.length > 0 ? 'flex' : 'none';
+      }
+    }
+
+    function triggerAiSummary(taskId) {
+      if (!taskId || summarizingTaskId === taskId) return;
+      summarizingTaskId = taskId;
+      fetch(`/api/tasks/${taskId}/summarize/`, {
+        method: 'POST',
+        headers: {
+          'X-CSRFToken': getCsrfToken(),
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ force: false }),
+      })
+        .then((res) => res.json())
+        .then((data) => {
+          if (data.status === 'ok' && activeDebugTaskId === taskId && data.live_progress) {
+            renderLiveProgress(data.live_progress);
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (summarizingTaskId === taskId) summarizingTaskId = null;
+        });
+    }
+
+    function applyDebugTaskData(t, openModal) {
+      const modal = document.getElementById('debugLogModal');
+      if (!modal) return;
+      document.getElementById('debugLogTitle').textContent = t.title;
+      document.getElementById('debugLogMeta').innerHTML = `
+        <span>任务ID: <b>${escapeHtml(t.id)}</b></span>
+        <span>状态: <b>${escapeHtml(t.status_display)}</b></span>`;
+
+      renderLiveProgress(t.live_progress);
+
+      // 仅首次打开弹窗时渲染流程图与日志区；后台轮询只刷新顶部「当前进展」，不打断下方阅读、滚动与选中的 Run
+      if (openModal) {
+        const rawLogs = (t.execution_logs && t.execution_logs.trim()) ? t.execution_logs : '';
+        lastRenderedLogs = rawLogs;
+        const tracePre = document.getElementById('debugTraceContent');
+        tracePre.textContent = rawLogs || '（该任务暂无记录到执行追踪日志，可能是旧版历史任务或测试入库数据）';
+        const structuredEl = document.getElementById('debugTraceStructured');
+        if (window.renderStructuredDebugLogs && structuredEl) {
+          const activeFilter = document.querySelector('.debug-filter-btn.active')?.getAttribute('data-filter') || 'all';
+          window.renderStructuredDebugLogs(rawLogs, structuredEl, activeFilter);
+        }
+
+        document.getElementById('debugEvalJson').textContent =
+          JSON.stringify(t.evaluation_result || {}, null, 2);
+
+        if (window.renderDebugBoardExtras) {
+          window.renderDebugBoardExtras(t);
+        }
+
+        modal.classList.add('active');
+      }
+
+      const lp = t.live_progress || {};
+      if (lp.ai_summary_due) {
+        triggerAiSummary(String(t.id));
+      }
+      if (lp.is_active && modal.classList.contains('active')) {
+        if (!debugPollTimer) {
+          debugPollTimer = setInterval(() => {
+            if (!activeDebugTaskId || !modal.classList.contains('active')) {
+              stopDebugPolling();
+              return;
+            }
+            fetch(`/api/tasks/${activeDebugTaskId}/detail/`)
+              .then((r) => r.json())
+              .then((d) => {
+                if (d.status === 'ok' && d.task && activeDebugTaskId === String(d.task.id)) {
+                  applyDebugTaskData(d.task, false);
+                }
+              })
+              .catch(() => {});
+          }, 3000);
+        }
+      } else {
+        stopDebugPolling();
+      }
+    }
+
+    function openDebugModalForTask(taskId) {
+      stopDebugPolling();
+      activeDebugTaskId = String(taskId);
+      lastRenderedLogs = null;
+      const modal = document.getElementById('debugLogModal');
+      if (modal) {
+        document.getElementById('debugLogTitle').textContent = '加载中...';
+        document.getElementById('debugLogMeta').innerHTML = '';
+        const structuredEl = document.getElementById('debugTraceStructured');
+        if (structuredEl) structuredEl.innerHTML = '<div class="debug-empty-note">正在加载日志...</div>';
+        modal.classList.add('active');
+      }
+      fetch(`/api/tasks/${taskId}/detail/`)
+        .then((res) => res.json())
+        .then((data) => {
+          if (data.status === 'ok' && data.task && activeDebugTaskId === String(taskId)) {
+            applyDebugTaskData(data.task, true);
+          } else if (data.status !== 'ok' && activeDebugTaskId === String(taskId)) {
+            document.getElementById('debugLogTitle').textContent = '加载失败';
+            const structuredEl = document.getElementById('debugTraceStructured');
+            if (structuredEl) {
+              structuredEl.innerHTML = `<div class="debug-empty-note" style="color: var(--rose);">${escapeHtml(data.message || '无法获取任务调试详情')}</div>`;
+            }
+          }
+        })
+        .catch(() => {
+          if (activeDebugTaskId !== String(taskId)) return;
+          document.getElementById('debugLogTitle').textContent = '加载失败';
+          const structuredEl = document.getElementById('debugTraceStructured');
+          if (structuredEl) {
+            structuredEl.innerHTML = '<div class="debug-empty-note" style="color: var(--rose);">网络异常，获取调试日志失败，请稍后重试</div>';
+          }
+        });
+    }
 
     // 删除任务确认模态框控制
     const deleteModal = document.getElementById('deleteConfirmModal');
@@ -536,7 +692,7 @@
       } else {
         const debugModal = document.getElementById('debugLogModal');
         if (debugModal && debugModal.classList.contains('active')) {
-          debugModal.classList.remove('active');
+          closeDebugModal();
         }
       }
     });
@@ -662,45 +818,19 @@
     }
 
     // 模态框关闭
-    const debugCloseBtn = document.getElementById('btnCloseDebugLog');
-    if (debugCloseBtn) {
-      debugCloseBtn.addEventListener('click', () => {
-        document.getElementById('debugLogModal').classList.remove('active');
+    const debugModalEl = document.getElementById('debugLogModal');
+    if (debugModalEl) {
+      debugModalEl.addEventListener('click', (e) => {
+        if (e.target === debugModalEl) closeDebugModal();
       });
     }
-    const copyDebugBtn = document.getElementById('btnCopyDebugLog');
-    if (copyDebugBtn) {
-      function markCopied() {
-        const orig = copyDebugBtn.textContent;
-        copyDebugBtn.textContent = '已复制';
-        setTimeout(() => { copyDebugBtn.textContent = orig; }, 1500);
-      }
-      function fallbackCopy(text) {
-        const ta = document.createElement('textarea');
-        ta.value = text;
-        ta.setAttribute('readonly', '');
-        ta.style.cssText = 'position:fixed;top:-9999px;left:-9999px;opacity:0;';
-        document.body.appendChild(ta);
-        ta.select();
-        let ok = false;
-        try {
-          ok = document.execCommand('copy');
-        } catch (_e) {
-          ok = false;
-        }
-        document.body.removeChild(ta);
-        if (ok) markCopied();
-      }
-      copyDebugBtn.addEventListener('click', () => {
-        const traceText = document.getElementById('debugTraceContent').textContent || '';
-        const jsonText = document.getElementById('debugEvalJson').textContent || '';
-        const combined = `=== EXECUTION TRACE ===\n${traceText}\n\n=== EVALUATION RESULT JSON ===\n${jsonText}`;
-        if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(combined).then(markCopied).catch(() => fallbackCopy(combined));
-        } else {
-          fallbackCopy(combined);
-        }
-      });
+    const debugCloseBtn = document.getElementById('btnCloseDebugLog');
+    if (debugCloseBtn) {
+      debugCloseBtn.addEventListener('click', closeDebugModal);
+    }
+    const debugFooterCloseBtn = document.getElementById('btnFooterCloseDebugLog');
+    if (debugFooterCloseBtn) {
+      debugFooterCloseBtn.addEventListener('click', closeDebugModal);
     }
 
     // 同步 GitLab 官方标签颜色

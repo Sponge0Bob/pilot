@@ -500,7 +500,7 @@ class WebTaskViewTests(TestCase):
     def test_poll_recovers_orphaned_evaluating_task(self, mock_dispatch):
         """回归验证：服务重启前遗留的 EVALUATING 孤儿任务，轮询时应自动恢复重调度"""
         from datetime import timedelta
-        from app.web.views import _SERVER_BOOT_TIME
+        from app.web.services import _SERVER_BOOT_TIME
 
         orphan_task = CodingTask.objects.create(
             user=self.test_user,
@@ -920,6 +920,121 @@ class WebTaskFilterTests(TestCase):
         poll_resp = self.client.get(reverse('api_poll_tasks'), {'project_id': '27,99'})
         self.assertEqual(poll_resp.status_code, 200)
         self.assertEqual({item['id'] for item in poll_resp.json()['tasks']}, {str(t1.id), str(t2.id)})
+
+
+class LiveProgressObserverTests(TestCase):
+    """测试执行详情实时进展提炼、task_detail_api 透出与 5 分钟 AI 播报接口"""
+
+    def setUp(self):
+        self.user = User.objects.create_user(username='observer_user', password='pw')
+        self.client.force_login(self.user)
+
+    def test_summarize_live_progress_and_detail_api(self):
+        from app.web.flow_parser import summarize_live_progress
+
+        task = CodingTask.objects.create(
+            user=self.user,
+            title='实时进展测试任务',
+            project_id=10,
+            project_name='demo/app',
+            base_branch='dev',
+            task_markdown='## 背景\nok\n## 方案\nok\n## 验证\nok\n## 验收\nok',
+            status=TaskStatus.RUNNING,
+            execution_logs="\n".join([
+                "[STAGE 2: PRECHECK] PASS",
+                "[ClaudeCode] [Stage 1/5 Plan] 启动 | model=qwen4-35b | max_turns=20",
+                "[ClaudeCode] [Stage 2/5 Code] 启动 | model=qwen4-35b | max_turns=20",
+                "[ClaudeCode] 工具调用: Edit | app/web/views.py",
+                "[ClaudeCode] [Stage 3/5 Test] 启动 | model=qwen4-35b | max_turns=15",
+                "[ClaudeCode] Bash结果 (exit=0): uv run pytest | 10 passed",
+            ]),
+        )
+
+        lp = summarize_live_progress(task)
+        self.assertTrue(lp['is_active'])
+        self.assertEqual(lp['current_stage'], 'Stage 3 单测验证')
+        self.assertIn('Bash结果', lp['headline'])
+        self.assertEqual(len(lp['recent_actions']), 3)
+        self.assertTrue(lp['ai_summary_due'])
+
+        resp = self.client.get(reverse('api_task_detail', args=[task.id]))
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()['task']
+        self.assertIn('live_progress', data)
+        self.assertEqual(data['live_progress']['current_stage'], 'Stage 3 单测验证')
+
+    def test_summarize_task_progress_api_caches_for_five_minutes(self):
+        from unittest.mock import MagicMock, patch
+
+        task = CodingTask.objects.create(
+            user=self.user,
+            title='AI 播报缓存测试',
+            project_id=11,
+            project_name='demo/app',
+            base_branch='dev',
+            task_markdown='## 背景\nok\n## 方案\nok\n## 验证\nok\n## 验收\nok',
+            status=TaskStatus.RUNNING,
+            execution_logs="[ClaudeCode] [Stage 2/5 Code] 启动 | model=qwen4-35b\n[ClaudeCode] 工具调用: Edit | app/a.py",
+        )
+
+        mock_llm = MagicMock()
+        mock_llm.invoke.return_value = MagicMock(content="当前正在 Stage 2 自主编码，刚修改了 app/a.py，下一步将进入单测验证。")
+
+        with patch('app.web.progress_observer.is_valid_api_key', return_value=True), \
+             patch('app.web.progress_observer.create_chat_llm', return_value=mock_llm):
+            r1 = self.client.post(
+                reverse('api_summarize_task_progress', args=[task.id]),
+                data='{}',
+                content_type='application/json',
+            )
+            self.assertEqual(r1.status_code, 200)
+            self.assertFalse(r1.json()['cached'])
+            self.assertIn('Stage 2', r1.json()['summary'])
+            self.assertEqual(mock_llm.invoke.call_count, 1)
+
+            # 5 分钟内非强制刷新应命中缓存，不重复调用 LLM
+            r2 = self.client.post(
+                reverse('api_summarize_task_progress', args=[task.id]),
+                data='{}',
+                content_type='application/json',
+            )
+            self.assertEqual(r2.status_code, 200)
+            self.assertTrue(r2.json()['cached'])
+            self.assertEqual(mock_llm.invoke.call_count, 1)
+
+    def test_progress_observer_isolates_latest_run_logs(self):
+        from unittest.mock import MagicMock, patch
+        from app.web.progress_observer import generate_ai_progress_summary
+
+        task = CodingTask.objects.create(
+            user=self.user,
+            title='跨轮日志隔离测试',
+            project_id=12,
+            project_name='demo/app',
+            base_branch='dev',
+            task_markdown='## 背景\nok\n## 方案\nok\n## 验证\nok\n## 验收\nok',
+            status=TaskStatus.FAILED,
+            error_message='本轮单测超时',
+            execution_logs="\n".join([
+                "[STAGE 2: PRECHECK] PASS",
+                "[ClaudeCode] [Stage 2/5 Code] 启动 | model=qwen4-35b",
+                "[ClaudeCode] 执行异常: OLD_RUN_FATAL_ERROR",
+                "=== 第 2 次重试编码 ===",
+                "[ClaudeCode] [Stage 2/5 Code] 启动 | model=qwen4-35b",
+                "[ClaudeCode] [Stage 3/5 Test] 启动 | model=qwen4-35b",
+            ]),
+        )
+
+        mock_llm = MagicMock()
+        mock_llm.invoke.return_value = MagicMock(content="巡检：FAILED｜执行失败\n- 已完成：进入单测\n- 当前正在：已结束\n- 风险卡点：本轮单测超时")
+
+        with patch('app.web.progress_observer.is_valid_api_key', return_value=True), \
+             patch('app.web.progress_observer.create_chat_llm', return_value=mock_llm):
+            res = generate_ai_progress_summary(task, bypass_cooldown=True)
+            self.assertFalse(res['cached'])
+            sent_prompt = mock_llm.invoke.call_args[0][0][1].content
+            self.assertNotIn('OLD_RUN_FATAL_ERROR', sent_prompt)
+            self.assertIn('本轮单测超时', sent_prompt)
 
 
 

@@ -153,36 +153,6 @@ class DeepAgentsLangGraphRunner(CoderRunner):
             )
 
 
-class OpenCodeRunner(CoderRunner):
-    """预留外部 OpenCode CLI 引擎适配占位"""
-
-    def run(
-        self,
-        worktree_path: Path | str,
-        task_markdown: str,
-        evaluation_result: dict[str, Any] | None = None,
-        cancel_checker: Callable[[], bool] | None = None,
-        log_callback: Callable[[str], None] | None = None,
-        human_guidance: str = "",
-    ) -> CoderResult:
-        raise NotImplementedError("OpenCodeRunner 为预留扩展引擎，当前默认使用 DeepAgentsLangGraphRunner")
-
-
-class PiSdkRunner(CoderRunner):
-    """预留 Pi SDK 引擎适配占位"""
-
-    def run(
-        self,
-        worktree_path: Path | str,
-        task_markdown: str,
-        evaluation_result: dict[str, Any] | None = None,
-        cancel_checker: Callable[[], bool] | None = None,
-        log_callback: Callable[[str], None] | None = None,
-        human_guidance: str = "",
-    ) -> CoderResult:
-        raise NotImplementedError("PiSdkRunner 为预留扩展引擎，当前默认使用 DeepAgentsLangGraphRunner")
-
-
 def _has_anthropic_config() -> bool:
     api_key = (getattr(settings, "ANTHROPIC_API_KEY", "") or "").strip()
     base_url = (getattr(settings, "ANTHROPIC_BASE_URL", "") or "").strip()
@@ -206,8 +176,4 @@ def get_coder_runner(engine: str | None = None) -> CoderRunner:
         from app.agents.coder.claude_code_runner import ClaudeCodeRunner
 
         return ClaudeCodeRunner()
-    if selected == "opencode":
-        return OpenCodeRunner()
-    if selected in ("pi", "pi_sdk"):
-        return PiSdkRunner()
     raise ValueError(f"不支持的编码引擎: {selected}")

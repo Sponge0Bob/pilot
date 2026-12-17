@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Optional
 
 from django.db import close_old_connections
+from django.utils import timezone
 
 from app.agents.coder.nodes.reviewer import find_hollow_tests_in_diff
 from app.agents.coder.runner import CoderRunner, get_coder_runner
@@ -26,15 +27,11 @@ from app.agents.coder.snapshot import (
     save_snapshot,
 )
 from app.core.config import settings
-from app.gitlab.issues import GitLabIssueService
-from app.gitlab.merge_requests import GitLabMergeRequestService
 from app.web.models import CodingTask, TaskStatus
 from app.worktree.manager import WorktreeManager
 from app.worktree.security import redact_secrets
 
 logger = logging.getLogger(__name__)
-
-_PLACEHOLDER_KEYS = {"", "placeholder_key", "your_llm_api_key_here"}
 
 
 def _sanitize_branch_slug(raw: str) -> str:
@@ -73,11 +70,12 @@ def _extract_recommended_branch(task_markdown: str, evaluation_result: dict | No
 
 
 def _suggest_branch_slug_with_llm(title: str, task_markdown: str) -> str:
+    from app.core.llm import create_chat_llm, is_valid_api_key
+
     api_key = (getattr(settings, "LLM_API_KEY", "") or "").strip()
-    if api_key in _PLACEHOLDER_KEYS:
+    if not is_valid_api_key(api_key):
         return ""
     try:
-        from app.core.llm import create_chat_llm
         llm = create_chat_llm(
             api_key=api_key,
             temperature=0.1,
@@ -307,19 +305,26 @@ class PipelineDispatcher:
             log_buffer: list[str] = []
             last_flush = [time.monotonic()]
 
+            log_lock = threading.Lock()
+
             def _flush_logs(force: bool = False) -> None:
-                now = time.monotonic()
-                if not force and (now - last_flush[0]) < 1.5:
-                    return
-                if not log_buffer:
-                    return
-                close_old_connections()
-                chunk = "\n".join(log_buffer)
-                log_buffer.clear()
-                last_flush[0] = now
-                t_obj = CodingTask.objects.filter(id=task_id).values_list("execution_logs", flat=True).first() or ""
-                merged = f"{t_obj}\n{chunk}".strip() if t_obj else chunk
-                CodingTask.objects.filter(id=task_id).update(execution_logs=merged)
+                with log_lock:
+                    now = time.monotonic()
+                    if not force and (now - last_flush[0]) < 1.5:
+                        return
+                    if not log_buffer:
+                        return
+                    chunk = "\n".join(log_buffer)
+                    log_buffer.clear()
+                    last_flush[0] = now
+                    try:
+                        close_old_connections()
+                        t_obj = CodingTask.objects.filter(id=task_id).values_list("execution_logs", flat=True).first() or ""
+                        merged = f"{t_obj}\n{chunk}".strip() if t_obj else chunk
+                        CodingTask.objects.filter(id=task_id).update(execution_logs=merged, updated_at=timezone.now())
+                    except Exception as flush_exc:
+                        log_buffer.insert(0, chunk)
+                        logger.warning("刷新任务日志暂存失败，将在下轮重试 (%s): %s", task_id, flush_exc)
 
             def _log_cb(line: str) -> None:
                 log_buffer.append(redact_secrets(line))
@@ -350,11 +355,38 @@ class PipelineDispatcher:
                 except (TypeError, ValueError):
                     pass
 
-            result = coder_runner.run(
-                wt_path,
-                task.task_markdown,
-                **run_kwargs,
+            hb_stop = threading.Event()
+
+            def _ai_heartbeat_loop() -> None:
+                from app.web.progress_observer import AI_SUMMARY_INTERVAL_SECONDS, generate_ai_progress_summary
+
+                while not hb_stop.wait(AI_SUMMARY_INTERVAL_SECONDS):
+                    try:
+                        close_old_connections()
+                        _flush_logs(force=True)
+                        t_now = CodingTask.objects.filter(id=task_id).first()
+                        if not t_now or t_now.status not in (TaskStatus.RUNNING, TaskStatus.TESTING):
+                            break
+                        generate_ai_progress_summary(t_now, force=False)
+                    except Exception as hb_exc:
+                        logger.debug("后台 AI 心跳巡检跳过 (%s): %s", task_id, hb_exc)
+                    finally:
+                        close_old_connections()
+
+            hb_thread = threading.Thread(
+                target=_ai_heartbeat_loop,
+                name=f"ai-hb-{str(task_id)[:8]}",
+                daemon=True,
             )
+            hb_thread.start()
+            try:
+                result = coder_runner.run(
+                    wt_path,
+                    task.task_markdown,
+                    **run_kwargs,
+                )
+            finally:
+                hb_stop.set()
             _flush_logs(force=True)
 
             close_old_connections()
@@ -380,6 +412,7 @@ class PipelineDispatcher:
                 f"全链路总计={task.token_usage.get('total_tokens', 0)}"
             )
             task.execution_logs = f"{task.execution_logs.rstrip()}\n{tok_line}" if task.execution_logs else tok_line
+            prev_preview = task.coder_preview if isinstance(task.coder_preview, dict) else {}
             task.coder_preview = {
                 "diff_patch": result.diff_patch,
                 "changed_files": result.changed_files,
@@ -392,6 +425,10 @@ class PipelineDispatcher:
                 "target_branch": target_branch,
                 "eval_metrics": result.eval_metrics,
             }
+            if prev_preview.get("ai_progress_summary"):
+                task.coder_preview["ai_progress_summary"] = prev_preview["ai_progress_summary"]
+            if prev_preview.get("ai_progress_updated_at"):
+                task.coder_preview["ai_progress_updated_at"] = prev_preview["ai_progress_updated_at"]
 
             if result.status == CoderStatus.SUCCESS:
                 raw_title = (task.title or "").strip()
@@ -420,35 +457,8 @@ class PipelineDispatcher:
                 task.coder_preview["merge_check"] = merge_check
                 if merge_check["merge_ready"]:
                     wt_mgr.push_branch(wt_path, target_branch)
-                    token_val = (getattr(settings, "GITLAB_PRIVATE_TOKEN", "") or "").strip()
-                    if token_val and "placeholder" not in token_val:
-                        try:
-                            mr_info = GitLabMergeRequestService.create_or_update_merge_request(
-                                project_id=task.project_id,
-                                source_branch=target_branch,
-                                target_branch=task.base_branch,
-                                title=base_msg,
-                                issue_iid=task.gitlab_issue_iid,
-                                is_draft=bool(result.is_draft_mr),
-                                reviewer_username=getattr(task.user, "username", ""),
-                                labels=task.labels,
-                                summary=result.summary,
-                                review_report=result.review_report,
-                                changed_files=result.changed_files,
-                                task_markdown=task.task_markdown,
-                                test_output=getattr(result, "test_output", ""),
-                            )
-                            task.gitlab_mr_iid = mr_info.get("iid")
-                            task.gitlab_mr_url = mr_info.get("web_url", "")
-                            task.coder_preview["mr"] = mr_info
-                            mr_log = f"[MR] 已自动创建/更新 Merge Request !{task.gitlab_mr_iid} ({target_branch} -> {task.base_branch}): {task.gitlab_mr_url}"
-                            task.execution_logs = f"{task.execution_logs.rstrip()}\n{mr_log}" if task.execution_logs else mr_log
-                        except Exception as mr_exc:
-                            safe_mr_err = redact_secrets(str(mr_exc))
-                            logger.warning(f"任务 {task_id} 创建 MR 失败（分支已推送）: {safe_mr_err}")
-                            task.coder_preview["mr_error"] = safe_mr_err
-                            mr_warn = f"[MR] 分支已推送，但自动创建 MR 失败: {safe_mr_err}"
-                            task.execution_logs = f"{task.execution_logs.rstrip()}\n{mr_warn}" if task.execution_logs else mr_warn
+                    skip_mr_log = f"[MR] 分支已推送至远端，测试阶段暂不自动创建 MR（{target_branch} -> {task.base_branch}）"
+                    task.execution_logs = f"{task.execution_logs.rstrip()}\n{skip_mr_log}" if task.execution_logs else skip_mr_log
                     task.status = TaskStatus.SUCCESS
                     # 任务成功后清理快照，避免下次误恢复旧补丁
                     clear_snapshot(task_id)
@@ -481,6 +491,12 @@ class PipelineDispatcher:
                 "execution_logs",
                 "updated_at",
             ])
+
+            try:
+                from app.web.progress_observer import generate_ai_progress_summary
+                generate_ai_progress_summary(task, bypass_cooldown=True)
+            except Exception as final_hb_exc:
+                logger.debug("终态补刷 AI 巡检跳过 (%s): %s", task_id, final_hb_exc)
 
         except Exception as exc:
             logger.exception(f"任务 {task_id} 编排执行异常")

@@ -56,9 +56,6 @@
             <span class="step-num">01</span>
             <span>基础配置与代码基线</span>
           </div>
-          <span style="font-size: 12px; font-family: var(--font-sans); color: var(--text-light); text-transform: uppercase;">
-            GitLab Repo &amp; Dev Branch
-          </span>
         </div>
 
         <div class="form-row">
@@ -76,7 +73,7 @@
           <div class="form-group" style="margin-bottom: 0;">
             <label class="form-label">基准分支</label>
             <select id="branchSelect" class="form-select" name="branch" style="cursor: pointer;">
-              <option value="{{ default_branch }}" selected>{{ default_branch }} (默认基准分支)</option>
+              <option value="{{ default_branch }}" selected>{{ default_branch }}</option>
             </select>
           </div>
         </div>
@@ -142,14 +139,14 @@
         <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 20px; min-height: 340px;">
           <div style="display: flex; flex-direction: column;">
             <div style="font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.5px; color: var(--text-muted); margin-bottom: 8px;">
-              任务书内容：
+              Markdown
             </div>
-            <textarea id="planTextarea" class="form-textarea" style="flex: 1; min-height: 340px; max-height: 480px; resize: vertical; font-family: var(--font-mono); font-size: 13px; line-height: 1.6;" placeholder="请点击上方「导入本地 .md」或在此直接编写规范任务书..."></textarea>
+            <textarea id="planTextarea" class="form-textarea" style="flex: 1; min-height: 340px; max-height: 480px; resize: vertical; font-family: var(--font-mono); font-size: 13px; line-height: 1.6;" placeholder="点击「导入本地 .md」、拖拽 .md 文件至此或直接编写..."></textarea>
           </div>
 
           <div style="display: flex; flex-direction: column;">
             <div style="font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.5px; color: var(--text-muted); margin-bottom: 8px;">
-              实时解析预览：
+              预览
             </div>
             <div id="planPreview" class="markdown-preview" style="flex: 1; min-height: 340px; max-height: 480px; overflow-y: auto; padding: 16px; border: 1px solid var(--border-color); border-radius: 8px; background: #ffffff;">
               <span style="color: var(--text-light); font-size: 13px;">等待输入或导入任务书内容...</span>
@@ -162,52 +159,11 @@
       <div style="display: flex; justify-content: flex-end; align-items: center; gap: 18px; margin-top: 10px;">
         <span id="submitHint" style="font-size: 13px; font-family: var(--font-sans); font-weight: 600; color: var(--text-muted);"></span>
         <button type="submit" id="btnSubmitTask" class="btn-main" style="padding: 14px 40px; font-size: 14px; font-weight: 800;" disabled>
-          立即提交研发任务 ➔
+          提交任务
         </button>
       </div>
     </form>
   </main>
-
-  <!-- 成功弹窗 Modal -->
-  <div id="vortexSuccessModal" class="stratis-modal-backdrop">
-    <div class="stratis-modal-box">
-      <div style="text-align: center; margin-bottom: 24px;">
-        <div style="width: 56px; height: 56px; border-radius: 50%; background: var(--emerald-light); color: var(--emerald); display: grid; place-items: center; margin: 0 auto 14px; border: 1px solid rgba(16, 185, 129, 0.3);">
-          <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-            <polyline points="20 6 9 17 4 12"></polyline>
-          </svg>
-        </div>
-        <h3 style="font-family: var(--font-display); font-size: 22px; font-weight: 800; color: var(--primary-color); margin-bottom: 8px;">
-          研发任务已成功建单！
-        </h3>
-        <p id="modalTaskSummary" style="font-size: 13px; color: var(--text-muted);">
-          已自动在 GitLab 仓库建立 Issue 并加入流水线调度队列。
-        </p>
-      </div>
-
-      <div style="background: var(--bg-light); border: 1px solid var(--border-color); border-radius: 10px; padding: 16px 20px; margin-bottom: 26px; font-family: var(--font-sans); font-size: 13px;">
-        <div style="display: flex; justify-content: space-between; margin-bottom: 10px;">
-          <span style="color: var(--text-muted);">GitLab Issue:</span>
-          <a id="modalIssueLink" href="#" target="_blank" rel="noopener noreferrer" style="color: var(--accent-color); font-weight: 700; text-decoration: underline;">
-            #0 (点击在新窗口打开)
-          </a>
-        </div>
-        <div style="display: flex; justify-content: space-between;">
-          <span style="color: var(--text-muted);">流水线状态:</span>
-          <span style="color: #3730a3; font-weight: 700;">已排队待调度</span>
-        </div>
-      </div>
-
-      <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 14px;">
-        <a href="{% url 'tasks' %}" class="btn-main" style="text-align: center; justify-content: center;">
-          前往「我的任务」
-        </a>
-        <button type="button" id="btnModalClose" class="outline-btn" style="text-align: center; justify-content: center;">
-          继续发起新任务
-        </button>
-      </div>
-    </div>
-  </div>
 
   <!-- 极简单行页脚 -->
   <footer style="text-align: center; padding: 24px 16px; font-size: 12px; color: var(--text-light); border-top: 1px solid var(--border-color); margin-top: auto; font-family: var(--font-sans);">
@@ -216,6 +172,6 @@
 
   <!-- Scripts -->
   <script src="{% static 'web/js/common.js' %}?v=20261209a"></script>
-  <script src="{% static 'web/js/task-form.js' %}?v=20261209d"></script>
+  <script src="{% static 'web/js/task-form.js' %}?v=20261216a"></script>
 </body>
 </html>

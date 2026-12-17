@@ -421,3 +421,174 @@ def test_create_task_mr_api_updates_task(monkeypatch):
     task.refresh_from_db()
     assert task.gitlab_mr_iid == 205
     assert task.gitlab_mr_url.endswith("/205")
+
+
+def test_flow_parser_supports_claude_code_gate1_and_gate2():
+    from types import SimpleNamespace
+    from app.web.flow_parser import build_task_execution_flow
+
+    logs = "\n".join([
+        "[STAGE 1] 前置检查开始",
+        "[STAGE 2: PRECHECK] PASS",
+        "[ClaudeCode Gate1] 调用工具: list_repo_files",
+        "[ClaudeCode Gate1] 调用工具: read_repo_file",
+        "[ClaudeCode Gate1] 智能体结束探索，原始返回: {}",
+        "[STAGE 4] ISSUE #18 created",
+        "[ClaudeCode] 启动编码引擎 | model=qwen4-35b | max_turns=30 | endpoint=http://127.0.0.1:11000/v1",
+        "[ClaudeCode] 工具调用: Read | app/web/views.py",
+        "[ClaudeCode] 工具调用: Edit | app/web/views.py",
+        "[ClaudeCode] 编码完成 | 改动文件 2 个 | turns=5 | tokens=1200",
+    ])
+    task = SimpleNamespace(
+        execution_logs=logs,
+        evaluation_result={"precheck": {"passed": True}, "can_proceed_to_issue": True},
+        coder_preview={"changed_files": ["app/web/views.py", "tests/test_views.py"]},
+        status=TaskStatus.SUCCESS,
+        target_branch="18-feat-claude-logs",
+        error_message="",
+        gitlab_issue_iid=18,
+    )
+
+    flow = build_task_execution_flow(task)
+    arch_node = next(n for n in flow["stage1"] if n["id"] == "architect")
+    assert arch_node["state"] == "done"
+    assert arch_node["count"] == 2
+
+    assert flow["total_runs"] == 1
+    assert [n["id"] for n in flow["stage2"]] == ["claude_init", "coder", "verify", "push"]
+    assert all(n["state"] == "done" for n in flow["stage2"])
+    coder_node = next(n for n in flow["stage2"] if n["id"] == "coder")
+    assert coder_node["count"] == 2
+    assert "2 个改动文件" in coder_node["summary"]
+
+
+def test_flow_parser_splits_multiple_claude_code_runs_and_failed_state():
+    from types import SimpleNamespace
+    from app.web.flow_parser import build_task_execution_flow
+
+    logs = "\n".join([
+        "[STAGE 2: PRECHECK] PASS",
+        "[ClaudeCode] 启动编码引擎 | model=qwen4-35b | max_turns=30",
+        "[ClaudeCode] 工具调用: Read | app/a.py",
+        "[ClaudeCode] 执行异常: timeout",
+        "=== 第 2 次重试编码 ===",
+        "[ClaudeCode] 启动编码引擎 | model=qwen4-35b | max_turns=30",
+        "[ClaudeCode] 工具调用: Edit | app/a.py",
+        "[ClaudeCode] 编码完成 | 改动文件 1 个 | turns=3 | tokens=800",
+    ])
+    task = SimpleNamespace(
+        execution_logs=logs,
+        evaluation_result={"precheck": {"passed": True}, "can_proceed_to_issue": True},
+        coder_preview={"changed_files": ["app/a.py"]},
+        status=TaskStatus.SUCCESS,
+        target_branch="19-feat-retry",
+        error_message="",
+        gitlab_issue_iid=19,
+    )
+
+    flow = build_task_execution_flow(task)
+    assert flow["total_runs"] == 2
+    run1_nodes = {n["id"]: n for n in flow["stage2_runs"][0]["nodes"]}
+    run2_nodes = {n["id"]: n for n in flow["stage2_runs"][1]["nodes"]}
+    assert run1_nodes["coder"]["state"] == "failed"
+    assert run1_nodes["verify"]["state"] == "failed"
+    assert run1_nodes["push"]["state"] == "failed"
+    assert all(n["state"] == "done" for n in run2_nodes.values())
+
+
+@override_settings(ALLOWED_HOSTS=["*"])
+def test_retry_success_task_clears_old_mr_and_branch(monkeypatch):
+    from types import SimpleNamespace
+    from app.gitlab.issues import GitLabIssueService
+
+    user, _ = User.objects.get_or_create(username="dev_retry_clear_mr")
+    task = CodingTask.objects.create(
+        user=user,
+        title="已交付重跑清理旧MR",
+        project_id=12,
+        project_name="demo/repo",
+        base_branch="dev",
+        task_markdown="## 背景\nok\n## 方案\nok\n## 验证\nok\n## 验收\nok",
+        status=TaskStatus.SUCCESS,
+        gitlab_issue_iid=8,
+        gitlab_issue_url="https://gitlab.example.com/demo/repo/-/issues/8",
+        gitlab_mr_iid=1,
+        gitlab_mr_url="https://gitlab.example.com/demo/repo/-/merge_requests/1",
+        target_branch="8-feat-test",
+        coder_preview={"diff_patch": "diff --git a/a.py b/a.py"},
+    )
+
+    monkeypatch.setattr(GitLabIssueService, "is_branch_merged", classmethod(lambda cls, *a, **kw: False))
+    monkeypatch.setattr(GitLabIssueService, "delete_remote_branch_if_unmerged", classmethod(lambda cls, *a, **kw: True))
+    monkeypatch.setattr("app.pipeline.orchestrator.get_dispatcher", lambda: SimpleNamespace(submit_task=lambda *a, **kw: None))
+
+    client = Client()
+    client.force_login(user)
+    resp = client.post(f"/api/tasks/{task.id}/retry/", data="{}", content_type="application/json")
+    assert resp.status_code == 200
+    task.refresh_from_db()
+    assert task.gitlab_mr_iid is None
+    assert task.gitlab_mr_url == ""
+    assert task.target_branch == ""
+    assert task.coder_preview == {}
+
+
+def test_flow_parser_caps_displayed_runs_to_latest_three():
+    from types import SimpleNamespace
+    from app.web.flow_parser import build_task_execution_flow
+
+    chunks = ["[STAGE 2: PRECHECK] PASS"]
+    for i in range(1, 9):
+        if i > 1:
+            chunks.append(f"=== 第 {i} 次重试编码 ===")
+        chunks.append(f"[ClaudeCode] 启动编码引擎 | model=qwen4-35b | max_turns=30")
+        chunks.append(f"[ClaudeCode] 编码完成 | 改动文件 1 个 | turns=2 | tokens=100")
+
+    task = SimpleNamespace(
+        execution_logs="\n".join(chunks),
+        evaluation_result={"precheck": {"passed": True}, "can_proceed_to_issue": True},
+        coder_preview={"changed_files": ["app/a.py"]},
+        status=TaskStatus.SUCCESS,
+        target_branch="20-feat-ring-runs",
+        error_message="",
+        gitlab_issue_iid=20,
+    )
+
+    flow = build_task_execution_flow(task)
+    assert flow["total_runs"] == 8
+    assert [r["label"] for r in flow["stage2_runs"]] == ["Run 6", "Run 7", "Run 8"]
+
+
+def test_flow_parser_supports_claude_code_5stage_pipeline_logs():
+    from types import SimpleNamespace
+    from app.web.flow_parser import build_task_execution_flow
+
+    logs = "\n".join([
+        "[STAGE 2: PRECHECK] PASS",
+        "[ClaudeCode Gate1] 调用工具: list_repo_files",
+        "[ClaudeCode] [Stage 1/5 Plan] 启动 | model=qwen4-35b | max_turns=20",
+        "[ClaudeCode] 工具调用: Read | app/web/views.py",
+        "[ClaudeCode] [Stage 2/5 Code] 启动 | model=qwen4-35b | max_turns=20 | resume=sess-1",
+        "[ClaudeCode] 工具调用: Edit | app/web/views.py",
+        "[ClaudeCode] [Stage 3/5 Test] 启动 | model=qwen4-35b | max_turns=15 | resume=sess-1",
+        "[ClaudeCode] Bash结果 (exit=0): uv run pytest | 10 passed",
+        "[ClaudeCode] [Stage 4/5 Compare] 启动 | model=qwen4-35b | max_turns=15 | resume=sess-1",
+        "[ClaudeCode] [Stage 5/5 Done] 验收通过 | 改动文件 2 个 | turns=12 | tokens=5000",
+    ])
+    task = SimpleNamespace(
+        execution_logs=logs,
+        evaluation_result={"precheck": {"passed": True}, "can_proceed_to_issue": True},
+        coder_preview={"changed_files": ["app/web/views.py", "tests/test_views.py"]},
+        status=TaskStatus.SUCCESS,
+        target_branch="21-feat-5stage",
+        error_message="",
+        gitlab_issue_iid=21,
+    )
+
+    flow = build_task_execution_flow(task)
+    assert flow["total_runs"] == 1
+    assert [n["id"] for n in flow["stage2"]] == ["plan", "coder", "test_runner", "reviewer", "push"]
+    assert all(n["state"] == "done" for n in flow["stage2"])
+    assert next(n for n in flow["stage2"] if n["id"] == "coder")["count"] == 1
+    assert next(n for n in flow["stage2"] if n["id"] == "test_runner")["count"] == 1
+    assert flow["stage2_runs"][0]["stats"] == {"turns": 12, "tokens": 5000, "is_running": False}

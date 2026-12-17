@@ -33,6 +33,7 @@ document.addEventListener('DOMContentLoaded', function () {
           }
         })
         .catch(() => {
+          alert('网络异常，启动请求失败，请稍后重试');
           startBtn.disabled = false;
           startBtn.textContent = '开始编码';
         });
@@ -64,6 +65,7 @@ document.addEventListener('DOMContentLoaded', function () {
           }
         })
         .catch(() => {
+          alert('网络异常，中止请求失败，请稍后重试');
           cancelBtn.disabled = false;
           cancelBtn.textContent = '中止';
         });
@@ -96,6 +98,7 @@ document.addEventListener('DOMContentLoaded', function () {
           }
         })
         .catch(() => {
+          alert('网络异常，重试请求失败，请稍后重试');
           retryBtn.disabled = false;
           retryBtn.textContent = origLabel;
         });
@@ -114,107 +117,156 @@ document.addEventListener('DOMContentLoaded', function () {
       }
       return;
     }
+  });
 
-    // 5. 调试日志中追加引擎诊断摘要
-    const debugBtn = e.target.closest('.btn-debug-log');
-    if (debugBtn) {
-      const taskId = debugBtn.getAttribute('data-task-id');
-      fetch(`/api/tasks/${taskId}/detail/`)
-        .then((res) => res.json())
-        .then((data) => {
-          if (data.status === 'ok' && data.task) {
-            const t = data.task;
-            const flowEl = document.getElementById('debugFlowGraph');
-            const flowDetailEl = document.getElementById('debugFlowDetail');
-            if (window.renderExecutionFlowGraph && flowEl) {
-              window.renderExecutionFlowGraph(t.execution_flow, flowEl, flowDetailEl);
-            }
-            const tokens = t.token_usage || {};
-            const preview = t.coder_preview || {};
-            const metrics = preview.eval_metrics || null;
-            const mergeCheck = preview.merge_check || null;
+  let lastDebugTask = null;
 
-            const gridEl = document.getElementById('debugEvalMetricsGrid');
-            const totalTok = Number(tokens.total_tokens || 0);
-            const promptTok = Number(tokens.prompt_tokens || 0);
-            const cachedTok = Number(tokens.cached_tokens || 0);
-            const cachePct = promptTok > 0 ? Math.round((cachedTok / promptTok) * 100) : 0;
+  function renderMetricsGrid(t, selectedRun) {
+    const tokens = t.token_usage || {};
+    const preview = t.coder_preview || {};
+    const metrics = preview.eval_metrics || null;
+    const mergeCheck = preview.merge_check || null;
+    const runStats = (selectedRun && selectedRun.stats) || null;
 
-            if (gridEl) {
-              const cards = [];
-              if (totalTok > 0) {
-                cards.push({
-                  label: '总 Tokens',
-                  val: totalTok.toLocaleString(),
-                  ok: true,
-                });
-                cards.push({
-                  label: 'Prefix Cache 命中',
-                  val: `${cachedTok.toLocaleString()} (${cachePct}%)`,
-                  ok: cachedTok > 0,
-                });
-                if (tokens.stage1 || tokens.stage2) {
-                  const s1 = Number((tokens.stage1 && tokens.stage1.total_tokens) || 0);
-                  const s2 = Number((tokens.stage2 && tokens.stage2.total_tokens) || 0);
-                  cards.push({
-                    label: 'Stage 1 / 2',
-                    val: `${s1.toLocaleString()} / ${s2.toLocaleString()}`,
-                    ok: true,
-                  });
-                }
-              }
-              if (metrics) {
-                cards.push({
-                  label: '先读后改',
-                  val: metrics.explored_before_edit ? '是' : '否',
-                  ok: Boolean(metrics.explored_before_edit),
-                });
-                cards.push({
-                  label: '重复读文件',
-                  val: `${metrics.duplicate_read_count ?? 0} 次`,
-                  ok: (metrics.duplicate_read_count ?? 0) === 0,
-                });
-                cards.push({
-                  label: '改后重测',
-                  val: metrics.verified_after_last_edit ? '已重测' : '未重测',
-                  ok: Boolean(metrics.verified_after_last_edit),
-                });
-                cards.push({
-                  label: '工具报错',
-                  val: `${metrics.tool_error_count ?? 0} / ${metrics.tool_calls_total ?? 0}`,
-                  ok: (metrics.tool_error_count ?? 0) === 0,
-                });
-              }
-              if (mergeCheck) {
-                cards.push({
-                  label: '合并审查',
-                  val: mergeCheck.merge_ready ? '通过' : '拦截',
-                  ok: Boolean(mergeCheck.merge_ready),
-                });
-              }
-              if (metrics || (preview.loop_count ?? 0) > 0) {
-                cards.push({
-                  label: '编码轮次',
-                  val: `${preview.loop_count ?? 0} 轮`,
-                  ok: true,
-                });
-              }
-              if (cards.length > 0) {
-                gridEl.innerHTML = cards
-                  .map(
-                    (c) =>
-                      `<div class="eval-metric-card ${c.ok ? 'eval-metric-ok' : 'eval-metric-warn'}">` +
-                      `<div class="eval-metric-label">${c.label}</div>` +
-                      `<div class="eval-metric-val">${c.val}</div>` +
-                      `</div>`
-                  )
-                  .join('');
-                gridEl.style.display = 'grid';
-              } else {
-                gridEl.style.display = 'none';
-                gridEl.innerHTML = '';
-              }
-            }
+    const gridEl = document.getElementById('debugEvalMetricsGrid');
+    const totalTok = Number(tokens.total_tokens || 0);
+    const promptTok = Number(tokens.prompt_tokens || 0);
+    const cachedTok = Number(tokens.cached_tokens || 0);
+    const cachePct = promptTok > 0 ? Math.round((cachedTok / promptTok) * 100) : 0;
+
+    if (gridEl) {
+      const cards = [];
+      if (runStats) {
+        const tokNum = Number(runStats.tokens || 0);
+        const tokVal = tokNum > 0
+          ? tokNum.toLocaleString()
+          : (runStats.is_running ? '统计中' : '0');
+        cards.push({
+          label: `${selectedRun.label || '本轮'} Tokens`,
+          val: tokVal,
+          ok: true,
+        });
+      } else if (totalTok > 0) {
+        cards.push({
+          label: '总 Tokens',
+          val: totalTok.toLocaleString(),
+          ok: true,
+        });
+      }
+      if (totalTok > 0) {
+        cards.push({
+          label: 'Prefix Cache 命中',
+          val: `${cachedTok.toLocaleString()} (${cachePct}%)`,
+          ok: cachedTok > 0,
+        });
+      }
+      if (metrics && metrics.explored_before_edit !== undefined) {
+        cards.push({
+          label: '先读后改',
+          val: metrics.explored_before_edit ? '是' : '否',
+          ok: Boolean(metrics.explored_before_edit),
+        });
+        cards.push({
+          label: '重复读文件',
+          val: `${metrics.duplicate_read_count ?? 0} 次`,
+          ok: (metrics.duplicate_read_count ?? 0) === 0,
+        });
+        cards.push({
+          label: '改后重测',
+          val: metrics.verified_after_last_edit ? '已重测' : '未重测',
+          ok: Boolean(metrics.verified_after_last_edit),
+        });
+        cards.push({
+          label: '工具报错',
+          val: `${metrics.tool_error_count ?? 0} / ${metrics.tool_calls_total ?? 0}`,
+          ok: (metrics.tool_error_count ?? 0) === 0,
+        });
+      }
+      if (metrics && metrics.claude_session_id) {
+        const rawSid = String(metrics.claude_session_id).slice(0, 8);
+        const safeSid = window.AbPilotCommon ? window.AbPilotCommon.escapeHtml(rawSid) : rawSid;
+        cards.push({
+          label: '执行引擎',
+          val: 'Claude Code',
+          ok: true,
+        });
+        cards.push({
+          label: 'Session',
+          val: safeSid,
+          ok: true,
+        });
+      }
+      if (mergeCheck) {
+        cards.push({
+          label: '合并审查',
+          val: mergeCheck.merge_ready ? '通过' : '拦截',
+          ok: Boolean(mergeCheck.merge_ready),
+        });
+      }
+      if (runStats) {
+        const turnNum = runStats.turns ?? 0;
+        cards.push({
+          label: '对话次数',
+          val: runStats.is_running && turnNum === 0
+            ? '运行中'
+            : `${turnNum} 次`,
+          ok: true,
+        });
+      } else if (metrics || (preview.loop_count ?? 0) > 0) {
+        cards.push({
+          label: '对话次数',
+          val: `${preview.loop_count ?? 0} 次`,
+          ok: true,
+        });
+      }
+      if (cards.length > 0) {
+        gridEl.innerHTML = cards
+          .map(
+            (c) =>
+              `<div class="eval-metric-card ${c.ok ? 'eval-metric-ok' : 'eval-metric-warn'}">` +
+              `<div class="eval-metric-label">${c.label}</div>` +
+              `<div class="eval-metric-val">${c.val}</div>` +
+              `</div>`
+          )
+          .join('');
+        gridEl.style.display = 'grid';
+      } else {
+        gridEl.style.display = 'none';
+        gridEl.innerHTML = '';
+      }
+    }
+  }
+
+  window.onFlowRunSelected = function (selectedRun) {
+    if (!lastDebugTask) return;
+    renderMetricsGrid(lastDebugTask, selectedRun);
+    if (selectedRun && typeof selectedRun.raw_logs === 'string' && selectedRun.raw_logs.trim()) {
+      const tracePre = document.getElementById('debugTraceContent');
+      const structuredEl = document.getElementById('debugTraceStructured');
+      if (tracePre) tracePre.textContent = selectedRun.raw_logs;
+      if (window.renderStructuredDebugLogs && structuredEl) {
+        const activeFilter = document.querySelector('.debug-filter-btn.active')?.getAttribute('data-filter') || 'all';
+        window.renderStructuredDebugLogs(selectedRun.raw_logs, structuredEl, activeFilter);
+      }
+    }
+  };
+
+  window.renderDebugBoardExtras = function (t) {
+    if (!t) return;
+    lastDebugTask = t;
+    const flowEl = document.getElementById('debugFlowGraph');
+    const flowDetailEl = document.getElementById('debugFlowDetail');
+    if (window.renderExecutionFlowGraph && flowEl) {
+      window.renderExecutionFlowGraph(t.execution_flow, flowEl, flowDetailEl);
+    }
+    const tokens = t.token_usage || {};
+    const preview = t.coder_preview || {};
+    const metrics = preview.eval_metrics || null;
+    const mergeCheck = preview.merge_check || null;
+    const totalTok = Number(tokens.total_tokens || 0);
+    const s2Runs = (t.execution_flow && Array.isArray(t.execution_flow.stage2_runs)) ? t.execution_flow.stage2_runs : [];
+    const latestRun = s2Runs.length > 0 ? s2Runs[s2Runs.length - 1] : null;
+    renderMetricsGrid(t, latestRun);
 
             const diagSection = document.getElementById('debugEngineDiagSection');
             const hasStage2Data = Boolean(
@@ -245,9 +297,5 @@ document.addEventListener('DOMContentLoaded', function () {
                 2
               );
             }
-          }
-        })
-        .catch(() => {});
-    }
-  });
+  };
 });

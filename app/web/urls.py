@@ -13,6 +13,7 @@ urlpatterns = [
     path('api/tasks/submit/', views.submit_task_api, name='api_submit_task'),
     path('api/tasks/poll/', views.poll_tasks_api, name='api_poll_tasks'),
     path('api/tasks/<uuid:task_id>/detail/', views.task_detail_api, name='api_task_detail'),
+    path('api/tasks/<uuid:task_id>/summarize/', views.summarize_task_progress_api, name='api_summarize_task_progress'),
     path('api/tasks/<uuid:task_id>/confirm/', views.confirm_task_issue_api, name='api_confirm_task'),
     path('api/tasks/<uuid:task_id>/start/', views.start_task_api, name='api_start_task'),
     path('api/tasks/<uuid:task_id>/cancel/', views.cancel_task_api, name='api_cancel_task'),

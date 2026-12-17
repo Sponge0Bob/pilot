@@ -14,16 +14,17 @@
   function classifyLine(line) {
     const t = line.trim();
     if (
-      /沙箱安全拦截:|Traceback \(most recent call last\):|\[(?:ERROR|RECOVERY|MISSING|ENV_MISMATCH|WORKTREE_RISK|ENV GATE BLOCKED|STAGE 2: BLOCKED)\]|【物理探查结果:\s*不存在】|\[TestRunner\]\s*(?:测试失败|运行环境\/版本受阻)/.test(t) ||
+      /沙箱安全拦截:|Traceback \(most recent call last\):|\[(?:ERROR|RECOVERY|MISSING|ENV_MISMATCH|WORKTREE_RISK|ENV GATE BLOCKED|STAGE 2: BLOCKED)\]|【物理探查结果:\s*不存在】|\[TestRunner\]\s*(?:测试失败|运行环境\/版本受阻)|未配置有效的|未产生文件改动|未产生任何有效代码变更|独立 Reviewer 驳回|\[ClaudeCode\]\s*Bash结果\s*\(FAIL/.test(t) ||
+      /\[ClaudeCode(?:\s+Gate1)?\][^\n]*(?:执行异常|超时|已中止|未产生文件改动|未产生任何有效代码变更|失败)/.test(t) ||
       /^\[\d{2}:\d{2}:\d{2}\]\s*(?:\[ROUND\s+\d+\]\s*)?(?:拦截|失败|异常|超时)/.test(t) ||
       /^(?:NameError|OperationalError|ValueError|TypeError|RuntimeError|KeyError|AttributeError|ImportError|SyntaxError|TimeoutError|AssertionError|Error|FAILED):/.test(t)
     ) {
       return 'error';
     }
-    if (/\[STAGE\s+\d|\[GATE\s+1\s+AUDIT\]|\[GATE\s+1\s+路径与环境核验清单\]|\[OK\]|\[DECISION\]|\[STAGE\s+2\s+TOKEN\s+USAGE\]|\[TOKEN\s+USAGE\]|\[FINALIZE\]|\[Planner\]|\[Reviewer\]|\[Reflector\]|\[TestRunner\]/i.test(t)) {
+    if (/\[STAGE\s+\d|\[GATE\s+1\s+AUDIT\]|\[GATE\s+1\s+路径与环境核验清单\]|\[OK\]|\[DECISION\]|\[STAGE\s+2\s+TOKEN\s+USAGE\]|\[TOKEN\s+USAGE\]|\[FINALIZE\]|\[Planner\]|\[Reviewer\]|\[Reflector\]|\[TestRunner\]|\[ClaudeCode\]\s*(?:启动编码引擎|编码完成|\[Stage\s+[1-5]\/5[^\]]*\])|\[ClaudeCode Gate1\]\s*智能体结束探索/i.test(t)) {
       return 'stage';
     }
-    if (/\[Agent->Tool\]|\[Tool<-|->\s*CALL\s|<-\s*RESULT\s|\[(?:HOST_PATH|REPO_FILE|RUNTIME_ENV|HOST_ENV_DISCOVERY|PATH_REWRITE)\]/i.test(t)) {
+    if (/\[Agent->Tool\]|\[Tool<-|->\s*CALL\s|<-\s*RESULT\s|\[(?:HOST_PATH|REPO_FILE|RUNTIME_ENV|HOST_ENV_DISCOVERY|PATH_REWRITE)\]|\[ClaudeCode\]\s*(?:工具调用:|Bash结果)|\[ClaudeCode Gate1\]\s*调用工具:/i.test(t)) {
       return 'tool';
     }
     if (/\[Agent思考\]/i.test(t)) {
@@ -38,6 +39,15 @@
       const m = t.match(/模型=([^\s|]+)/);
       return m ? `架构师评估 · ${m[1]}` : '架构师评估';
     }
+    if (t.startsWith('[ClaudeCode] 启动编码引擎')) {
+      const m = t.match(/model=([^\s|]+)/);
+      return m ? `Claude Code · ${m[1]}` : 'Claude Code';
+    }
+    const ccStage = t.match(/^\[ClaudeCode\]\s*\[(Stage\s+[1-5]\/5)[^\]]*\]\s*启动/);
+    if (ccStage) {
+      const m = t.match(/model=([^\s|]+)/);
+      return m ? `${ccStage[1]} · ${m[1]}` : ccStage[1];
+    }
     return t;
   }
 
@@ -46,7 +56,7 @@
     const rounds = [];
     let current = { title: '执行日志', lines: [] };
 
-    const headerRe = /(?:^|\s)(===\s*第\s*\d+\s*次(?:重试编码|重新编码)\s*===|第\s*\d+\s*轮[^\n]*|\[AGENT INIT\][^\n]*|\[ContextLoader\][^\n]*|\[RECOVERY\][^\n]*|\[Coder\]\s*第\s*\d+\/\d+\s*轮[^\n]*)/;
+    const headerRe = /(?:^|\s)(===\s*第\s*\d+\s*次(?:重试编码|重新编码)\s*===|第\s*\d+\s*轮[^\n]*|\[AGENT INIT\][^\n]*|\[ContextLoader\][^\n]*|\[ClaudeCode\]\s*(?:启动编码引擎|\[Stage\s+[1-5]\/5[^\]]*\]\s*启动)[^\n]*|\[RECOVERY\][^\n]*|\[Coder\]\s*第\s*\d+\/\d+\s*轮[^\n]*)/;
     for (const line of lines) {
       const m = line.match(headerRe);
       if (m && current.lines.length > 0) {
@@ -77,42 +87,100 @@
     const mode = filterMode || 'all';
     const rounds = splitRounds(text);
     const htmlParts = [];
+    const lazyPayloads = [];
+
+    function buildLinesHtml(items) {
+      if (!items.length) return '<div class="debug-empty-note">无匹配日志</div>';
+      return items
+        .map((it) => `<div class="debug-log-line debug-line-${it.kind}">${escapeHtml(it.line)}</div>`)
+        .join('');
+    }
 
     rounds.forEach((round, idx) => {
-      const filtered = round.lines.filter((line) => {
-        if (!line.trim()) return mode === 'all';
+      let errCount = 0;
+      const filtered = [];
+      for (const line of round.lines) {
         const kind = classifyLine(line);
-        if (mode === 'stage') return kind === 'stage' || kind === 'error';
-        if (mode === 'error') return kind === 'error';
-        return true;
-      });
+        if (kind === 'error') errCount += 1;
+        if (!line.trim()) {
+          if (mode === 'all') filtered.push({ line, kind });
+          continue;
+        }
+        if (mode === 'stage') {
+          if (kind === 'stage' || kind === 'error') filtered.push({ line, kind });
+        } else if (mode === 'error') {
+          if (kind === 'error') filtered.push({ line, kind });
+        } else {
+          filtered.push({ line, kind });
+        }
+      }
       if (mode !== 'all' && filtered.length === 0) return;
 
       const isLatest = idx === rounds.length - 1;
-      const errCount = round.lines.filter((l) => classifyLine(l) === 'error').length;
       const errBadge =
         errCount > 0 ? `<span class="debug-round-err">${errCount} 处异常</span>` : '';
 
-      const linesHtml = filtered
-        .map((line) => {
-          const kind = classifyLine(line);
-          return `<div class="debug-log-line debug-line-${kind}">${escapeHtml(line)}</div>`;
-        })
-        .join('');
+      const lazyIdx = lazyPayloads.length;
+      lazyPayloads.push(isLatest ? null : filtered);
+      const bodyHtml = isLatest
+        ? buildLinesHtml(filtered)
+        : '<div class="debug-empty-note">展开查看本轮日志...</div>';
 
       htmlParts.push(`
-        <details class="debug-round-card" ${isLatest ? 'open' : ''}>
+        <details class="debug-round-card" data-lazy-idx="${lazyIdx}" ${isLatest ? 'open' : ''}>
           <summary class="debug-round-summary">
             <span class="debug-round-title">#${idx + 1} ${escapeHtml(round.title)}</span>
-            <span class="debug-round-meta">${filtered.length} 行 ${errBadge}</span>
+            <span class="debug-round-meta">${filtered.length} 行 ${errBadge} <button type="button" class="btn-copy-round" data-copy-idx="${idx}">复制</button></span>
           </summary>
-          <div class="debug-round-body">${linesHtml || '<div class="debug-empty-note">无匹配日志</div>'}</div>
+          <div class="debug-round-body">${bodyHtml}</div>
         </details>
       `);
     });
 
     containerEl.innerHTML =
       htmlParts.join('') || '<div class="debug-empty-note">当前筛选条件下无匹配日志</div>';
+
+    containerEl.querySelectorAll('.btn-copy-round').forEach((btn) => {
+      btn.addEventListener('click', (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const rIdx = parseInt(btn.getAttribute('data-copy-idx'), 10);
+        const target = rounds[rIdx];
+        if (!target) return;
+        const textToCopy = target.lines.join('\n');
+        const markOk = () => {
+          btn.textContent = '已复制';
+          setTimeout(() => { btn.textContent = '复制'; }, 1500);
+        };
+        const fallbackCopy = () => {
+          const ta = document.createElement('textarea');
+          ta.value = textToCopy;
+          ta.setAttribute('readonly', '');
+          ta.style.cssText = 'position:fixed;top:-9999px;left:-9999px;opacity:0;';
+          document.body.appendChild(ta);
+          ta.select();
+          try { if (document.execCommand('copy')) markOk(); } catch (_e) {}
+          document.body.removeChild(ta);
+        };
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(textToCopy).then(markOk).catch(fallbackCopy);
+        } else {
+          fallbackCopy();
+        }
+      });
+    });
+
+    containerEl.querySelectorAll('details.debug-round-card').forEach((det) => {
+      det.addEventListener('toggle', () => {
+        if (!det.open) return;
+        const idx = parseInt(det.getAttribute('data-lazy-idx'), 10);
+        const items = lazyPayloads[idx];
+        if (!items) return;
+        lazyPayloads[idx] = null;
+        const bodyEl = det.querySelector('.debug-round-body');
+        if (bodyEl) bodyEl.innerHTML = buildLinesHtml(items);
+      });
+    });
   };
 
   window.renderExecutionFlowGraph = function (flowData, graphEl, detailEl) {
@@ -138,11 +206,11 @@
 
     const stage1Runs =
       Array.isArray(flowData.stage1_runs) && flowData.stage1_runs.length > 0
-        ? flowData.stage1_runs
+        ? flowData.stage1_runs.slice(-3)
         : [{ run_index: 1, label: 'Run 1', nodes: flowData.stage1 || [] }];
     const stage2Runs =
       Array.isArray(flowData.stage2_runs) && flowData.stage2_runs.length > 0
-        ? flowData.stage2_runs
+        ? flowData.stage2_runs.slice(-3)
         : [{ run_index: 1, label: 'Run 1', nodes: flowData.stage2 || [] }];
     const activeRunIdx = {
       stage1: stage1Runs.length - 1,
@@ -206,6 +274,10 @@
       graphEl.innerHTML =
         buildRow('stage1', 'Stage 1', stage1Runs, false) +
         buildRow('stage2', 'Stage 2', stage2Runs, true);
+      if (typeof window.onFlowRunSelected === 'function') {
+        const curS2 = stage2Runs[activeRunIdx.stage2 || 0] || null;
+        window.onFlowRunSelected(curS2);
+      }
     }
 
     function showNodeDetail(nodeId) {

@@ -84,17 +84,29 @@ IGNORED_DIRS = {".git", ".venv", "__pycache__", "node_modules", ".pytest_cache",
 _SENSITIVE_FILENAMES = {".env", ".env.local", ".env.production", ".env.development"}
 _SENSITIVE_EXTENSIONS = {".pem", ".key", ".p12", ".pfx"}
 
-# 高危命令拦截规则
+# 高危命令拦截规则（全局单一数据源，供 Sandbox 与 ClaudeCodeRunner 共享）
 _DANGEROUS_CMD_PATTERNS = [
     (re.compile(r"\bgit\s+push\b", re.IGNORECASE), "禁止在沙箱内执行 git push"),
+    (re.compile(r"\bgit\s+commit\b", re.IGNORECASE), "禁止在沙箱内执行 git commit"),
+    (re.compile(r"\bgit\s+reset\s+--hard\b", re.IGNORECASE), "禁止在沙箱内执行 git reset --hard"),
     (re.compile(r"\bgit\s+remote\b", re.IGNORECASE), "禁止在沙箱内修改或查看 git remote"),
+    (re.compile(r"\bsudo\b", re.IGNORECASE), "禁止在沙箱内使用 sudo"),
     (re.compile(r"(?:^|[;&|]\s*)cd\s+(?:\.\.|/)", re.IGNORECASE), "禁止使用 cd 跳出工作区"),
-    (re.compile(r"\brm\s+-[^\s]*r[^\s]*\s+(?:/(?:\s|$|\*)|\.\.|~)", re.IGNORECASE), "禁止高危递归删除操作"),
+    (re.compile(r"(?:^|\s)\.\./", re.IGNORECASE), "禁止在命令中使用 ../ 路径穿越"),
+    (re.compile(r"\brm\s+-[^\s]*r[^\s]*\s+(?:/|\.\.|~)", re.IGNORECASE), "禁止高危递归删除操作"),
     (re.compile(r"\brm\s+-[^\s]*f[^\s]*\s+/(?:\s|$|\*)", re.IGNORECASE), "禁止根目录强制删除"),
     (re.compile(r"\b(?:mkfs|fdisk|dd\s+if=|shutdown|reboot)\b", re.IGNORECASE), "禁止系统级破坏命令"),
     (re.compile(r"(?:^|\s|/)\.git(?:/|\s|$)", re.IGNORECASE), "禁止在命令中直接访问 .git 元数据目录"),
     (re.compile(r"\b(?:cat|head|tail|less|more|sed|awk|grep|python3?)\b[^\n]*\.env(?:\.\w+)?\b", re.IGNORECASE), "禁止通过命令读取 .env 敏感文件"),
 ]
+
+
+def find_dangerous_command_reason(cmd: str) -> str | None:
+    """匹配共享高危命令规则，命中时返回拦截原因，否则返回 None"""
+    for pattern, reason in _DANGEROUS_CMD_PATTERNS:
+        if pattern.search(cmd or ""):
+            return reason
+    return None
 
 # 日志脱敏正则
 _SECRET_PATTERNS = [
@@ -236,9 +248,9 @@ def validate_command_policy(
     if not isinstance(cmd, str) or not cmd.strip():
         raise SandboxViolationError("执行命令不能为空")
 
-    for pattern, reason in _DANGEROUS_CMD_PATTERNS:
-        if pattern.search(cmd):
-            raise SandboxViolationError(f"命令被沙箱安全策略拦截: {reason}")
+    danger_reason = find_dangerous_command_reason(cmd)
+    if danger_reason:
+        raise SandboxViolationError(f"命令被沙箱安全策略拦截: {danger_reason}")
 
     root_resolved = Path(worktree_root).resolve() if worktree_root is not None else None
     base_dir_str = str(BASE_DIR.resolve())

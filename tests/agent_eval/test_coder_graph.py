@@ -637,10 +637,13 @@ def test_reviewer_readonly_tools_path_alias_and_validation_error_recovery(tmp_pa
     assert any("工具参数或执行错误:" in txt for txt in llm.seen_tool_msgs)
 
 
-def test_planner_dynamic_token_budget_scales_by_difficulty():
+def test_planner_dynamic_token_budget_scales_by_difficulty(monkeypatch):
     """验证 Planner 根据难度 1-5 按倍率动态计算 task_token_budget 与 round_token_limit"""
     from app.agents.coder.context.token_manager import TokenTracker
     from app.agents.coder.nodes.planner import planner_node
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "MAX_TASK_TOKENS", 10_000_000)
 
     class _MockLLM:
         def __init__(self, score: int):

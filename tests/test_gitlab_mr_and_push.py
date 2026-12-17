@@ -197,7 +197,7 @@ def test_mr_service_assigns_project_maintainer_and_passes_labels(monkeypatch):
         def list(self, **kwargs):
             return [
                 SimpleNamespace(id=1, username="abpilot-bot", access_level=40),
-                SimpleNamespace(id=2, username="liangwei", access_level=40),
+                SimpleNamespace(id=2, username="maintainer_alice", access_level=40),
                 SimpleNamespace(id=8, username="dev_guest", access_level=30),
             ]
 

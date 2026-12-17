@@ -28,6 +28,8 @@ from app.agents.evaluator.prompts import ARCHITECT_SYSTEM_PROMPT
 from app.agents.evaluator.schemas import ArchitectDecision
 from app.agents.evaluator.tools import ARCHITECT_TOOLS
 from app.core.config import settings
+from app.core.llm import is_valid_api_key
+from app.core.runtime_env import format_runtime_env_label, normalize_runtime_env
 
 logger = logging.getLogger(__name__)
 
@@ -95,11 +97,6 @@ class ClaudeCodeArchitectAgent:
         runtime_env: Optional[Dict[str, Any]] = None,
     ) -> ArchitectDecision:
         """驱动 Claude Code SDK 展开 Gate 1 只读探查与风险审计，返回标准 ArchitectDecision。"""
-        from app.agents.evaluator.tools.env_tools import (
-            format_runtime_env_label,
-            normalize_runtime_env,
-        )
-
         norm_env = normalize_runtime_env(runtime_env)
         env_label = format_runtime_env_label(norm_env)
         explicit_target_env = (
@@ -117,7 +114,7 @@ class ClaudeCodeArchitectAgent:
             api_key=self._api_key,
             model=self._model,
         )
-        if not api_key or "placeholder" in api_key or "your_" in api_key:
+        if not is_valid_api_key(api_key):
             err = "未配置有效的 ANTHROPIC_API_KEY 或 LLM_API_KEY，无法启动 Gate 1 ClaudeCodeArchitectAgent"
             self._log_trace(trace, f"[ClaudeCode Gate1] {err}")
             return RequirementArchitectAgent._fallback_error_decision(err)

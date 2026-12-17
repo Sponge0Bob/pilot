@@ -11,6 +11,12 @@ from langchain_openai import ChatOpenAI
 from app.core.config import settings
 
 
+def is_valid_api_key(api_key: str | None) -> bool:
+    """校验 API Key 非空且非模板占位符"""
+    cleaned = (api_key or "").strip()
+    return bool(cleaned) and "placeholder" not in cleaned and "your_" not in cleaned
+
+
 def _is_anthropic_base_url(url: str) -> bool:
     normalized = (url or "").strip().rstrip("/").lower()
     return normalized.endswith("/anthropic") or "api.anthropic.com" in normalized

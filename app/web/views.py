@@ -12,7 +12,6 @@ from .models import CodingTask, TaskStatus
 from .services import (
     ACTIVE_ADMISSION_TASKS,
     ACTIVE_TASKS_LOCK,
-    _SERVER_BOOT_TIME,
     attach_label_badges,
     merge_round_logs,
     recover_orphaned_evaluating_tasks,
@@ -577,6 +576,14 @@ def task_detail_api(request, task_id):
     if err_resp:
         return err_resp
 
+    raw_preview = task.coder_preview if isinstance(task.coder_preview, dict) else {}
+    include_diff = request.GET.get('include_diff') == '1'
+    light_preview = (
+        raw_preview
+        if include_diff
+        else {k: v for k, v in raw_preview.items() if k not in ('diff_patch', 'test_output')}
+    )
+
     task_payload = {
         'id': str(task.id),
         'title': task.title,
@@ -597,19 +604,50 @@ def task_detail_api(request, task_id):
         'error_message': task.error_message,
         'cancel_requested': task.cancel_requested,
         'token_usage': task.token_usage or {},
-        'coder_preview': task.coder_preview or {},
+        'coder_preview': light_preview,
         'evaluation_result': task.evaluation_result,
         'stages': task.get_pipeline_stages(),
         'created_at': task.created_at.strftime("%Y-%m-%d %H:%M:%S"),
         'execution_logs': task.execution_logs,
         'retry_count': task.retry_count,
     }
-    from app.web.flow_parser import build_task_execution_flow
+    from app.web.flow_parser import build_task_execution_flow, summarize_live_progress
     task_payload['execution_flow'] = build_task_execution_flow(task)
+    task_payload['live_progress'] = summarize_live_progress(task)
 
     return JsonResponse({
         'status': 'ok',
         'task': task_payload,
+    })
+
+
+@login_required(login_url='login')
+def summarize_task_progress_api(request, task_id):
+    """为运行中任务生成轻量 AI 中文进度播报（默认 5 分钟节流，手动触发 30 秒防抖）"""
+    if request.method != 'POST':
+        return JsonResponse({'status': 'error', 'message': '仅支持 POST 请求'}, status=405)
+
+    task, err_resp = _get_accessible_task_or_error(request.user, task_id, error_msg='任务不存在或无权查看')
+    if err_resp:
+        return err_resp
+
+    force = False
+    try:
+        body = json.loads(request.body or '{}')
+        force = bool(body.get('force'))
+    except Exception:
+        force = False
+
+    from app.web.progress_observer import generate_ai_progress_summary
+    from app.web.flow_parser import summarize_live_progress
+
+    result = generate_ai_progress_summary(task, force=force)
+    return JsonResponse({
+        'status': 'ok',
+        'summary': result.get('summary', ''),
+        'updated_at': result.get('updated_at', ''),
+        'cached': bool(result.get('cached', False)),
+        'live_progress': summarize_live_progress(task),
     })
 
 
@@ -815,12 +853,22 @@ def retry_task_api(request, task_id):
         task.status = TaskStatus.RUNNING
     task.cancel_requested = False
     task.error_message = ""
+    task.gitlab_mr_iid = None
+    task.gitlab_mr_url = ""
+    if was_success:
+        task.target_branch = ""
+        task.coder_preview = {}
     retry_label = "重新编码" if was_success else "重试编码"
     sep_line = f"=== 第 {task.retry_count} 次{retry_label} ==="
     task.execution_logs = ((task.execution_logs or "") + f"\n{sep_line}").strip()
     if guidance:
         task.execution_logs = f"{task.execution_logs}\n[人工补充说明 #{task.retry_count}] {guidance}"
-    update_fields = ['retry_count', 'cancel_requested', 'error_message', 'execution_logs', 'updated_at']
+    update_fields = [
+        'retry_count', 'cancel_requested', 'error_message',
+        'gitlab_mr_iid', 'gitlab_mr_url', 'execution_logs', 'updated_at',
+    ]
+    if was_success:
+        update_fields.extend(['target_branch', 'coder_preview'])
     if not sync_mode:
         update_fields.append('status')
     task.save(update_fields=update_fields)

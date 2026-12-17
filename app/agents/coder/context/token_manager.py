@@ -98,8 +98,10 @@ class TokenTracker:
         return total
 
     def is_over_budget(self, max_tokens: int | None = None) -> bool:
-        """判断是否超出单任务 Token 预算"""
+        """判断是否超出单任务 Token 预算（<=0 表示不限制）"""
         limit = max_tokens if max_tokens is not None else settings.MAX_TASK_TOKENS
+        if limit <= 0:
+            return False
         return self.total_tokens >= limit
 
     def to_dict(self) -> dict[str, int]:

@@ -27,10 +27,6 @@ from app.worktree.manager import capture_worktree_diff
 logger = logging.getLogger(__name__)
 
 
-def _capture_worktree_diff(worktree_path: Path) -> tuple[str, list[str]]:
-    return capture_worktree_diff(worktree_path, redact=True)
-
-
 def _build_coordination_tools(declared_cmds_sink: list[str], escalation_sink: list[str]):
     @tool
     def declare_verification_commands(commands: list[str]) -> str:
@@ -405,8 +401,9 @@ def coder_node(
     watchdog = _CoderLoopWatchdog()
     start_tokens = token_tracker.total_tokens
     task_budget = state.get("task_token_budget")
-    default_round = max(250_000, int((task_budget or getattr(settings, "MAX_TASK_TOKENS", 10_000_000) or 10_000_000) * 0.45))
-    round_token_limit = int(state.get("round_token_limit") or default_round)
+    effective_budget = task_budget if task_budget is not None else int(getattr(settings, "MAX_TASK_TOKENS", 0) or 0)
+    default_round = max(250_000, int(effective_budget * 0.45)) if effective_budget > 0 else 0
+    round_token_limit = int(state.get("round_token_limit") if state.get("round_token_limit") is not None else default_round)
     budget_warned = False
     cancelled_mid_stream = False
     used_stream = hasattr(deep_agent, "stream")
@@ -453,7 +450,7 @@ def coder_node(
                                         log_cb(trace_line)
                                 if (
                                     token_tracker.is_over_budget(max_tokens=task_budget)
-                                    or (token_tracker.total_tokens - start_tokens) >= round_token_limit
+                                    or (round_token_limit > 0 and (token_tracker.total_tokens - start_tokens) >= round_token_limit)
                                 ):
                                     watchdog._pending_exec_soft_warn = False
                                     stop_reason = f"单轮或总 Token 达到实时熔断上限 ({token_tracker.total_tokens})，已自动收口"
@@ -461,6 +458,7 @@ def coder_node(
                                     not stop_reason
                                     and not budget_warned
                                     and not watchdog.has_edited_this_round
+                                    and round_token_limit > 0
                                     and (token_tracker.total_tokens - start_tokens) >= int(round_token_limit * 0.8)
                                 ):
                                     budget_warned = True
@@ -542,7 +540,7 @@ def coder_node(
         did_full_compact = True
 
     wt_path = Path(state["worktree_path"])
-    diff_patch, changed_files = _capture_worktree_diff(wt_path)
+    diff_patch, changed_files = capture_worktree_diff(wt_path, redact=True)
     # 从本轮轨迹中提炼真实执行过的命令与输出摘要，透传给 Reviewer 核验
     exec_traces: list[str] = []
     call_cmd_by_id: dict[str, str] = {}

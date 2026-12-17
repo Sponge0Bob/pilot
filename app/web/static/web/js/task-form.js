@@ -54,13 +54,23 @@
     const selectedLabelsInput = document.getElementById('selectedLabels');
     const projectLabelsContainer = document.getElementById('projectLabelsContainer');
 
-    // 模态弹窗元素
-    const successModal = document.getElementById('vortexSuccessModal');
-    const modalIssueLink = document.getElementById('modalIssueLink');
-    const modalTaskSummary = document.getElementById('modalTaskSummary');
-    const btnModalClose = document.getElementById('btnModalClose');
-
     if (!textarea || !btnSubmit) return;
+
+    const FORM_PREFS_KEY = 'abpilot_form_prefs';
+    function readFormPrefs() {
+        try {
+            return JSON.parse(localStorage.getItem(FORM_PREFS_KEY) || '{}') || {};
+        } catch (_e) {
+            return {};
+        }
+    }
+    function writeFormPrefs(updater) {
+        try {
+            const prefs = readFormPrefs();
+            updater(prefs);
+            localStorage.setItem(FORM_PREFS_KEY, JSON.stringify(prefs));
+        } catch (_e) {}
+    }
 
     // 获取 CSRF Token（复用 common.js）
     function getCsrfToken() {
@@ -102,6 +112,24 @@
         console.warn('恢复暂存任务书失败:', e);
     }
 
+    // 若无重提覆盖，从 localStorage 恢复上次选中的仓库、分支与标签
+    if (!currentParentTaskId) {
+        const prefs = readFormPrefs();
+        if (prefs.projectId && repoSelect) {
+            const savedPid = String(prefs.projectId);
+            if (Array.from(repoSelect.options).some(opt => opt.value === savedPid)) {
+                repoSelect.value = savedPid;
+            }
+        }
+        const activePid = repoSelect ? repoSelect.value : '';
+        if (activePid && prefs.branches && prefs.branches[activePid] && !pendingResubmitBranch) {
+            pendingResubmitBranch = prefs.branches[activePid];
+        }
+        if (activePid && prefs.labels && Array.isArray(prefs.labels[activePid]) && !pendingResubmitLabels) {
+            pendingResubmitLabels = prefs.labels[activePid].map(String);
+        }
+    }
+
     function applyChipVisual(chip, isActive) {
         const labelName = chip.getAttribute('data-label');
         const customColor = chip.getAttribute('data-color') || '#06b6d4';
@@ -127,6 +155,13 @@
         const activeChips = document.querySelectorAll('.label-chip.active');
         const labels = Array.from(activeChips).map(c => c.getAttribute('data-label'));
         selectedLabelsInput.value = JSON.stringify(labels);
+        const pid = repoSelect ? repoSelect.value : '';
+        if (pid) {
+            writeFormPrefs(prefs => {
+                prefs.labels = prefs.labels || {};
+                prefs.labels[pid] = labels;
+            });
+        }
         runStrictValidation();
     }
 
@@ -263,15 +298,38 @@
         } catch (err) {
             // 网络异常时保持 fallbackDefault 可用
             if (!branchSelect.value) {
-                branchSelect.innerHTML = `<option value="${fallbackDefault}" selected>${fallbackDefault} (默认基准)</option>`;
+                branchSelect.innerHTML = `<option value="${fallbackDefault}" selected>${fallbackDefault}</option>`;
             }
         }
     }
 
+    if (branchSelect) {
+        branchSelect.addEventListener('change', () => {
+            const pid = repoSelect ? repoSelect.value : '';
+            if (pid && branchSelect.value) {
+                writeFormPrefs(prefs => {
+                    prefs.branches = prefs.branches || {};
+                    prefs.branches[pid] = branchSelect.value;
+                });
+            }
+        });
+    }
+
     if (repoSelect) {
         repoSelect.addEventListener('change', () => {
-            loadProjectLabels(repoSelect.value);
-            loadProjectBranches(repoSelect.value);
+            const pid = repoSelect.value;
+            const prefs = readFormPrefs();
+            if (pid) {
+                writeFormPrefs(p => { p.projectId = pid; });
+                if (prefs.branches && prefs.branches[pid]) {
+                    pendingResubmitBranch = prefs.branches[pid];
+                }
+                if (prefs.labels && Array.isArray(prefs.labels[pid])) {
+                    pendingResubmitLabels = prefs.labels[pid].map(String);
+                }
+            }
+            loadProjectLabels(pid);
+            loadProjectBranches(pid);
         });
         if (repoSelect.value) {
             loadProjectLabels(repoSelect.value);
@@ -375,7 +433,7 @@
 
         if (canSubmit) {
             btnSubmit.disabled = false;
-            btnSubmit.textContent = '提交研发任务';
+            btnSubmit.textContent = '提交任务';
 
             if (planBlockNotice) {
                 planBlockNotice.textContent = '';
@@ -460,41 +518,46 @@
         });
     }
 
-    // 导入本地 .md
+    function loadMarkdownFile(file) {
+        if (!file) return;
+        const filename = file.name.toLowerCase();
+        if (!filename.endsWith('.md') && !filename.endsWith('.markdown')) {
+            alert('只支持导入 .md 格式的 Markdown 任务书！');
+            return;
+        }
+        const reader = new FileReader();
+        reader.onload = (event) => {
+            const content = event.target.result;
+            textarea.value = content;
+            tryExtractTitleFromMarkdown(content);
+            runStrictValidation();
+        };
+        reader.readAsText(file, 'utf-8');
+    }
+
+    // 导入本地 .md（按钮选择 + 拖拽到编辑区）
     if (btnUpload && fileInput) {
         btnUpload.addEventListener('click', () => fileInput.click());
         fileInput.addEventListener('change', (e) => {
             const file = e.target.files[0];
-            if (!file) return;
-
-            const filename = file.name.toLowerCase();
-            if (!filename.endsWith('.md') && !filename.endsWith('.markdown')) {
-                alert('只支持导入 .md 格式的 Markdown 任务书！');
-                fileInput.value = '';
-                return;
-            }
-
-            const reader = new FileReader();
-            reader.onload = (event) => {
-                const content = event.target.result;
-                textarea.value = content;
-                tryExtractTitleFromMarkdown(content);
-                runStrictValidation();
-                fileInput.value = '';
-            };
-            reader.readAsText(file, 'utf-8');
+            loadMarkdownFile(file);
+            fileInput.value = '';
         });
     }
 
-    // 弹窗关闭与继续提单
-    if (btnModalClose && successModal) {
-        btnModalClose.addEventListener('click', () => {
-            successModal.classList.remove('active');
-            if (titleInput) titleInput.value = '';
-            if (textarea) textarea.value = '';
-            runStrictValidation();
-        });
-    }
+    textarea.addEventListener('dragover', (e) => {
+        e.preventDefault();
+        textarea.style.borderColor = 'var(--accent-color)';
+    });
+    textarea.addEventListener('dragleave', () => {
+        textarea.style.borderColor = '';
+    });
+    textarea.addEventListener('drop', (e) => {
+        e.preventDefault();
+        textarea.style.borderColor = '';
+        const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+        loadMarkdownFile(file);
+    });
 
     // 5. 真实异步提交至后台 API 并立即跳转任务看板
     const taskForm = document.getElementById('taskForm');
